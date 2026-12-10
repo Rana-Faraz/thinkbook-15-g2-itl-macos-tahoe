@@ -127,40 +127,6 @@
 						<key>usb-port-type</key>
 						<integer>3</integer>
 					</dict>
-					<key>HS07</key>
-					<dict>
-						<key>Comment</key>
-						<string>Syntek Camera</string>
-						<key>UsbConnector</key>
-						<integer>255</integer>
-						<key>port</key>
-						<data>
-						BwAAAA==
-						</data>
-						<key>usb-port-number</key>
-						<data>
-						BwAAAA==
-						</data>
-						<key>usb-port-type</key>
-						<integer>255</integer>
-					</dict>
-					<key>HS09</key>
-					<dict>
-						<key>Comment</key>
-						<string>ELAN Fingerprint</string>
-						<key>UsbConnector</key>
-						<integer>255</integer>
-						<key>port</key>
-						<data>
-						CQAAAA==
-						</data>
-						<key>usb-port-number</key>
-						<data>
-						CQAAAA==
-						</data>
-						<key>usb-port-type</key>
-						<integer>255</integer>
-					</dict>
 					<key>HS10</key>
 					<dict>
 						<key>Comment</key>
