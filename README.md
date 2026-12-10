@@ -21,7 +21,7 @@ Complete, daily-driver **OpenCore 1.0.8** EFI, custom Tiger Lake **Iris Xe** GPU
 | **Wi-Fi** | Intel AX201 (`8086:A0F0`) | `ForbiddenItlwm 0.7.0-beta.3` (native Airport + AWDL + WPA3) | **Working (AirDrop + Continuity)** |
 | **Bluetooth** | Intel AX201 (`8087:0026`) | `IntelBluetoothFirmware 2.5.1` + `BlueToolFixup 2.7.2` + `BTLEAdvFixup 0.9.12` | **Working (AirDrop + Instant Hotspot)** |
 | **Audio** | Realtek ALC257 (`shdaid=11`) | `SimpleHDA 1.0.3` + custom `ThinkBookStudio.driver` + `TBAudioEngine` | **Working (6-Band Speaker DSP + AirPods Hi-Fi)** |
-| **Trackpad** | Synaptics `SYNA2BA6` (`06CB:CE2D`) over I2C0 | `VoodooI2C` + `VoodooI2CHID` + `SSDT-TPAD` (**native GPIO pin 196**, no polling) | **Working (Native Gestures)** |
+| **Trackpad** | Synaptics `SYNA2BA6` (`06CB:CE2D`) over I2C0 | `VoodooI2C` + `VoodooI2CHID` + `SSDT-TPAD` (**native GPIO pin 196**, no polling) | **Working (Native Gestures + Drag-and-Drop)** |
 | **Keyboard** | Internal PS/2 | `VoodooPS2Controller 2.3.7` | Working |
 | **EC / Fan / Battery** | Lenovo `VPC2004` (`VPC0`) + `DYTC` Rev 5 | `YogaSMC 1.5.3` + `SMCBatteryManager` + `ECEnabler` | **Working (6 SMC sensors, Conservation, PerfMode)** |
 | **Sleep** | Modern Standby (S0ix Deep Idle) | `S0ixStandby 0.8.3` + `DeepIdleInputWake 1.1.1` + `SSDT-DEEPIDLE` + `SSDT-LIDWAKE` | **99% PC10 / 99% CC7, Lid-Open Wake** |
@@ -100,14 +100,34 @@ launchctl disable "gui/$UID_CUR/com.apple.mediaanalysisd"
 launchctl disable "gui/$UID_CUR/com.apple.photoanalysisd"
 ```
 
-### 3. Install `WhateverXe-Graphics 0.4.6` + Optional Userland GPU Upgrades
+### 3. Trackpad Drag-and-Drop & Click Fix (`VoodooI2C` on macOS Tahoe)
+`VoodooI2C` emulates a non-Force-Touch Magic Trackpad 2 (`ForceSupported = false`). Leaving Force Click enabled (for example after syncing preferences from a real MacBook) or setting click thresholds to `0` breaks window resizing and drag-and-drop. Apply these defaults and reboot so `AppleMultitouchDevice` reloads `MultitouchPreferences`:
+```bash
+defaults write -g com.apple.trackpad.forceClick -int 0
+defaults write com.apple.AppleMultitouchTrackpad FirstClickThreshold -int 1
+defaults write com.apple.AppleMultitouchTrackpad SecondClickThreshold -int 1
+defaults write com.apple.AppleMultitouchTrackpad ForceSuppressed -bool true
+defaults write com.apple.AppleMultitouchTrackpad ActuateDetents -bool false
+defaults write com.apple.AppleMultitouchTrackpad Clicking -bool true
+defaults write com.apple.AppleMultitouchTrackpad Dragging -int 1
+defaults write com.apple.AppleMultitouchTrackpad DragLock -int 0
+defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad ForceSuppressed -bool true
+defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad ActuateDetents -bool false
+defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad Clicking -bool true
+defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad Dragging -int 1
+defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad DragLock -int 0
+/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u
+```
+Reboot once after applying so `AppleMultitouchDevice` picks up `Dragging = 1` and `FirstClickThreshold = 1` cleanly.
+
+### 4. Install `WhateverXe-Graphics 0.4.6` + Optional Userland GPU Upgrades
 1. Install official [`WhateverXe-Graphics 0.4.6`](https://github.com/b00t0x/WhateverXe-Graphics) (`AMFIAnchor.kext` + `AMFIAnchorInjector.kext` are already configured in `EFI/OC/Kexts`).
 2. *(Optional — Hardware 4K VP9, Hardware HEVC Encode, 15.5 ns `impostor.dylib`, and `ThinkBookStudio.driver`)*:
    - Mint your own local 3-tier `AMFIAnchor` CA following [`b00t0x/AMFIAnchor/Docs/Signing.md`](https://github.com/b00t0x/AMFIAnchor/blob/main/Docs/Signing.md) and replace `EFI/OC/Kexts/ThinkBookAnchorInjector.kext` with your generated injector kext.
    - Sign [`XeVP9`](https://github.com/rodgod-rr/XeVP9), [`XeHEVCEncoder`](https://github.com/moliyu/XeHEVCEncoder), your patched `impostor.dylib` (`patches/patch_impostor_fast_dladdr.py`), and `audio/build-audio.sh` outputs with `rcodesign 0.29.0` using your CA chain.
    - *Note:* If you run stock `WhateverXe-Graphics 0.4.6` without `XeVP9` / `XeHEVCEncoder`, remove `-wex-g15-vp9` and `-wex-hevc-enc` from `boot-args`.
 
-### 4. Future macOS Updates Reminder
+### 5. Future macOS Updates Reminder
 Before running any macOS Tahoe Software Update, temporarily remove `-btleadv`, `-btleadvnodupfilter`, `-btleadvlocalkeys`, and `-btleadvirklist` from `boot-args`, then re-enable them after the update completes.
 
 ---
