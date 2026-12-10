@@ -1,0 +1,164 @@
+diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
+index e541991..84cf02b 100644
+--- a/S0ixStandby/S0ixStandby.cpp
++++ b/S0ixStandby/S0ixStandby.cpp
+@@ -357,6 +357,7 @@ bool S0ixStandby::start(IOService *provider)
+ 	pmcDump = bootArg("-s0ixpmcdump");
+ 	d3Unbound = bootArg("-s0ixd3");
+ 	rtsxPM = bootArg("-s0ixrtsxpm");
++	o2PM = bootArg("-s0ixo2pm");
+ 	dsmEnabled = !bootArg("-s0ixnodsm");
+ 	// GPU reset at Deep Idle wake: on by default (Gen11/Gen12 iGPU only,
+ 	// decided in setupGPU); -s0ixnogpureset turns it off. -s0ixgpuprobe adds
+@@ -388,6 +389,7 @@ bool S0ixStandby::start(IOService *provider)
+ 	{ uint32_t v = 0; if (PE_parse_boot_argn("s0ixhdapg", &v, sizeof(v))) { hdaPgValue = v; hdaPgSet = true; } }
+ 	refclkWA = bootArg("-s0ixrefclk");
+ 	acNoRtc = bootArg("-s0ixacnortc");
++	allNoRtc = bootArg("-s0ixnortc");
+ 	ecWake = bootArg("-s0ixecwake");
+ 	uint32_t fn = 0;
+ 	if (PE_parse_boot_argn("s0ixfn", &fn, sizeof(fn)))
+@@ -482,15 +484,15 @@ bool S0ixStandby::start(IOService *provider)
+ 		setProperty("Wi-Fi driver", "pending (checked 30 s after boot)");
+ 	}
+ 
+-	if (acNoRtc) {
+-		if (setupRtcBlock() && workLoop) {
++	if (acNoRtc || allNoRtc) {
++		if (setupRtcBlock() && workLoop && acNoRtc && !allNoRtc) {
+ 			acTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::acTimerFired);
+ 			if (acTimer && workLoop->addEventSource(acTimer) != kIOReturnSuccess)
+ 				OSSafeReleaseNULL(acTimer);
+ 			if (acTimer) acTimer->setTimeoutMS(5000);
+ 		}
+ 	} else {
+-		setProperty("AC RTC wake block", "off (boot-arg -s0ixacnortc)");
++		setProperty("AC RTC wake block", "off (boot-arg -s0ixacnortc or -s0ixnortc)");
+ 	}
+ 
+ 	traceSetup();
+@@ -1039,6 +1041,64 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
+ 	LOG("RTS522A: %s", msg);
+ }
+ 
++// O2 Micro / BayHub SEABIRD1 (1217:8621) PCIe init & quiesce before PCI D3hot.
++// Matches Linux sdhci_pci_o2_probe() (drivers/mmc/host/sdhci-pci-o2micro.c)
++// for PCI_DEVICE_ID_O2_SEABIRD1 (0x8621), plus clears bus mastering / INTx.
++void S0ixStandby::o2PowerDown(IOPCIDevice *dev)
++{
++	if (!o2PM || !dev || dev->getClient()) return;
++	uint32_t id = dev->configRead32(kIOPCIConfigVendorID);
++	if ((id & 0xFFFFu) != 0x1217u || (id >> 16) != 0x8621u) return;
++	UInt8 pmCap = 0;
++	if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pmCap) || !pmCap) return;
++	uint16_t pm = dev->configRead16(pmCap + 4);
++	if (pm == 0xFFFFu) return;
++	if ((pm & 3u) != 0) {
++		dev->configWrite16(pmCap + 4, (uint16_t)(pm & ~3u));
++		IOSleep(10);
++	}
++	uint8_t wpB = dev->configRead8(0xD3);
++	uint8_t clkreqB = dev->configRead8(0xEC);
++	uint32_t misc2B = dev->configRead32(0xF0);
++	uint32_t pllB = dev->extendedConfigRead32(0x304);
++	uint32_t freg4B = dev->extendedConfigRead32(0x3E4);
++
++	// Unlock write-protect (O2_SD_LOCK_WP 0xD3 bit 7 = 0)
++	dev->configWrite8(0xD3, (uint8_t)(wpB & 0x7Fu));
++
++	// SEABIRD1 PLL & clock setup (sdhci-pci-o2micro.c)
++	uint32_t pll = pllB;
++	if ((pll & 0xFF000000u) == 0x01000000u) {
++		pll = (pll & 0x0000FFFFu) | 0x1F340000u;
++		dev->extendedConfigWrite32(0x304, pll);
++	} else {
++		pll = (pll & 0x0000FFFFu) | 0x25100000u;
++		dev->extendedConfigWrite32(0x304, pll);
++		uint32_t freg4 = dev->extendedConfigRead32(0x3E4);
++		dev->extendedConfigWrite32(0x3E4, freg4 | (1u << 22));
++	}
++	dev->extendedConfigWrite8(0x300, 0x55);
++	uint32_t misc2 = (misc2B & 0xFFE7FFFFu) | 0x00180000u;
++	dev->configWrite32(0xF0, misc2);
++	dev->extendedConfigWrite32(0x324, 1u);
++
++	// Lock write-protect (O2_SD_LOCK_WP 0xD3 bit 7 = 1)
++	dev->configWrite8(0xD3, (uint8_t)((dev->configRead8(0xD3)) | 0x80u));
++
++	// Disable bus mastering and INTx on driverless endpoint before D3hot
++	uint16_t cmdB = dev->configRead16(kIOPCIConfigCommand);
++	uint16_t cmdA = (uint16_t)((cmdB & ~kIOPCICommandBusMaster) | 0x0400u);
++	if (cmdA != cmdB) dev->configWrite16(kIOPCIConfigCommand, cmdA);
++
++	uint32_t pllA = dev->extendedConfigRead32(0x304);
++	uint32_t freg4A = dev->extendedConfigRead32(0x3E4);
++	char msg[224];
++	snprintf(msg, sizeof(msg), "1217:8621 WP %02x CLKREQ %02x PLL %08x->%08x FREG4 %08x->%08x CMD %04x->%04x",
++	         wpB, clkreqB, pllB, pllA, freg4B, freg4A, cmdB, cmdA);
++	setProperty("O2Micro PM", msg);
++	LOG("O2Micro: %s", msg);
++}
++
+ void S0ixStandby::scanUnbound()
+ {
+ 	if (!d3Unbound || !d3Lock) return;
+@@ -1087,6 +1147,8 @@ void S0ixStandby::scanUnbound()
+ 
+ 	if (rtsxPM)
+ 		for (uint32_t i = 0; i < n; i++) rtsxPowerDown(found[i]);
++	if (o2PM)
++		for (uint32_t i = 0; i < n; i++) o2PowerDown(found[i]);
+ 
+ 	IOLockLock(d3Lock);
+ 	for (uint32_t i = 0; i < d3Count; i++) OSSafeReleaseNULL(d3Dev[i]);
+@@ -2055,8 +2117,9 @@ bool S0ixStandby::setupRtcBlock()
+ 		return false;
+ 	}
+ 	pm1EnPort = (uint16_t)port;
+-	snprintf(buf, sizeof(buf), "armed: PM1_EN at I/O 0x%x (RTC_EN now %s)", pm1EnPort,
+-	         (inw(pm1EnPort) & kPm1RtcEn) ? "set" : "clear");
++	snprintf(buf, sizeof(buf), "armed (%s): PM1_EN at I/O 0x%x (RTC_EN now %s)",
++	         allNoRtc ? "AC + battery, -s0ixnortc" : "AC only, -s0ixacnortc",
++	         pm1EnPort, (inw(pm1EnPort) & kPm1RtcEn) ? "set" : "clear");
+ 	setProperty("AC RTC wake block", buf);
+ 	LOG("AC RTC wake block %s", buf);
+ 	return true;
+@@ -2560,7 +2623,7 @@ void S0ixStandby::onSleep()
+ 	}
+ 	// Last step: nothing after us may touch PM1_EN before the halt.
+ 	rtcBlocked = false;
+-	if (acNoRtc && pm1EnPort && onAC && lastSleepType == kSleepTypeDeepIdle) {
++	if ((allNoRtc || (acNoRtc && onAC)) && pm1EnPort && lastSleepType == kSleepTypeDeepIdle) {
+ 		// Two layers: the RTC's own alarm interrupt enable (CMOS register B
+ 		// AIE), so no alarm event is raised at all, and the ACPI fixed event
+ 		// enable RTC_EN, cleared again at the quiesce action in case the
+diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
+index a8e359f..3ebd8f3 100644
+--- a/S0ixStandby/S0ixStandby.hpp
++++ b/S0ixStandby/S0ixStandby.hpp
+@@ -104,6 +104,7 @@ private:
+ 	enum { kMaxD3 = 16 };
+ 	bool d3Unbound {false};
+ 	bool rtsxPM {false};
++	bool o2PM {false};
+ 	IOLock *d3Lock {nullptr};
+ 	IOPCIDevice *d3Dev[kMaxD3] {};
+ 	UInt8 d3Cap[kMaxD3] {};
+@@ -111,6 +112,7 @@ private:
+ 	IOTimerEventSource *scanTimer {nullptr};
+ 	void scanUnbound();
+ 	void rtsxPowerDown(IOPCIDevice *dev);
++	void o2PowerDown(IOPCIDevice *dev);
+ 
+ 	// SLP_S0 blocker report: PCH IP power-gating status read at the Deep Idle
+ 	// halt; IPs still powered (except always-on infrastructure) are reported
+@@ -417,7 +419,8 @@ private:
+ 	uint32_t lpmEn {0}, lpmRes0Sleep {0}, lpmRes0Wake {0}, lpmRes3Sleep {0}, lpmRes3Wake {0};
+ 
+ 	// -s0ixacnortc: no RTC alarm wakes from Deep Idle while on AC
+-	bool acNoRtc {false}, onAC {false}, rtcBlocked {false};
++	// -s0ixnortc: no RTC alarm wakes from Deep Idle on AC or battery
++	bool acNoRtc {false}, allNoRtc {false}, onAC {false}, rtcBlocked {false};
+ 	uint16_t pm1EnPort {0}, pm1EnSaved {0};
+ 	uint8_t cmosBSaved {0};
+ 	uint32_t rtcBlockCount {0};

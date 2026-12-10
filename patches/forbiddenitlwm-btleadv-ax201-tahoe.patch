@@ -1,0 +1,611 @@
+diff --git a/BTLEAdvFixup/BTLEAdvIrk.hpp b/BTLEAdvFixup/BTLEAdvIrk.hpp
+index 7332bd9..e4d2ba3 100644
+--- a/BTLEAdvFixup/BTLEAdvIrk.hpp
++++ b/BTLEAdvFixup/BTLEAdvIrk.hpp
+@@ -6,10 +6,12 @@
+ // bluetoothd treats an Intel controller as THIRD_PARTY_DONGLE: its vendor table stays empty and the add, remove
+ // and clear wrappers return 0xE11 without sending anything. With this flag, BTLEAdvPatches.hpp's irkList patches
+ // point those three wrappers at the Broadcom functions, and BTLEAdvFixup translates the 0xFCE9 commands into the
+-// standard ones the Intel controller knows: LE Add/Remove/Clear Resolving List (0x2027/0x2028/0x2029) and, once
+-// the first device is in the list, LE Set Address Resolution Enable (0x202d). The vendor command itself never
+-// reaches the controller: its request carries HCI_Read_Local_Version_Information (0x1001) instead, whose Command
+-// Complete is rewritten into the 0xFCE9 one bluetoothd waits for. Payloads (bluetoothd 25G241 _BCM_LEMetaAddIrk
++// standard ones the Intel controller knows: LE Add/Remove/Clear Resolving List (0x2027/0x2028/0x2029), LE Set
++// Privacy Mode (0x204e, Device Privacy Mode so peers advertising with their identity address are not dropped) and,
++// once the first device is in the list, LE Set Address Resolution Enable (0x202d). The vendor command itself never
++// reaches the controller: bluetoothd's request carries the final standard command (or HCI_Read_Local_Version_Information
++// 0x1001 when no real command goes out), whose Command Complete is rewritten into the 0xFCE9 one bluetoothd waits for.
++// Payloads (bluetoothd 25G241 _BCM_LEMetaAddIrk
+ // 0x1001a835a, _BCM_LEMetaRemoveIrk 0x1001a85b3, _BCM_LEMetaClearIrk 0x1001a876a; addresses already reversed into
+ // HCI byte order by bluetoothd):
+ //   add    FCE9 len=24: 02 | IRK[16] | type | addr[6]
+@@ -25,19 +27,29 @@ namespace BTLEAdv {
+ 
+ enum : uint16_t { kOpVendorLeMeta = 0xfce9, kOpReadLocalVersion = 0x1001, kOpResolvingAdd = 0x2027,
+                   kOpResolvingRemove = 0x2028, kOpResolvingClear = 0x2029, kOpResolutionEnable = 0x202d,
+-                  kOpHciReset = 0x0c03 };
++                  kOpPrivacyMode = 0x204e, kOpHciReset = 0x0c03 };
+ enum : uint8_t { kIrkSubAdd = 0x02, kIrkSubRemove = 0x03, kIrkSubClear = 0x04 };
++enum : uint8_t { kPrivacyModeNetwork = 0x00, kPrivacyModeDevice = 0x01 };
+ enum : uint8_t { kEvtCommandComplete = 0x0e };
+ // What a vendor command became. kind 0: not one of ours (forward unchanged).
+-enum : uint8_t { kIrkNone = 0, kIrkAdd = 1, kIrkRemove = 2, kIrkClear = 3, kIrkUnknown = 4 };
++// kIrkSkip: valid add with an all-zero peer IRK (nothing to resolve; answered with success without sending).
++enum : uint8_t { kIrkNone = 0, kIrkAdd = 1, kIrkRemove = 2, kIrkClear = 3, kIrkUnknown = 4, kIrkSkip = 5 };
+ 
+ struct IrkTranslation {
+     uint8_t kind;
+-    uint8_t command[3 + 39];    // the standard command, HCI layout: opcode (LE), length, parameters
+-    size_t length;              // 0 for kIrkUnknown (nothing to send)
++    uint8_t command[3 + 39];        // the standard command, HCI layout: opcode (LE), length, parameters
++    size_t length;                  // 0 for kIrkUnknown / kIrkSkip (nothing to send)
++    uint8_t privacyCommand[3 + 8];  // LE Set Privacy Mode (0x204e, Device Privacy Mode) paired with kIrkAdd
++    size_t privacyLength;           // 11 for kIrkAdd, 0 otherwise
+ };
+ 
+ inline uint16_t hciOpcode(const uint8_t *cmd, size_t len) { return len >= 2 ? uint16_t(cmd[0] | cmd[1] << 8) : 0; }
++inline bool isZeroIrk(const uint8_t *irk) {
++    uint8_t acc = 0;
++    for (size_t i = 0; i < 16; ++i)
++        acc |= irk[i];
++    return acc == 0;
++}
+ 
+ // Translates one HCI command from bluetoothd. Anything that isn't a complete 0xFCE9 IRK sub-op is kIrkNone, except
+ // a 0xFCE9 with another sub-op or a short payload, which is kIrkUnknown: it must not reach the Intel controller
+@@ -55,6 +67,11 @@ inline IrkTranslation translateIrkCommand(const uint8_t *cmd, size_t len) {
+     case kIrkSubAdd:
+         if (plen != 24)
+             return t;
++        // Local IRK is always zero: an all-zero peer IRK cannot resolve any RPA and wastes a resolving-list slot.
++        if (isZeroIrk(p + 1)) {
++            t.kind = kIrkSkip;
++            return t;
++        }
+         // LE Add Device To Resolving List: peer identity type, peer identity address, peer IRK, local IRK.
+         // The local IRK stays zero: the Mac's own address handling is bluetoothd's, unchanged.
+         t.command[0] = uint8_t(kOpResolvingAdd & 0xff);
+@@ -65,6 +82,16 @@ inline IrkTranslation translateIrkCommand(const uint8_t *cmd, size_t len) {
+         memcpy(t.command + 10, p + 1, 16);
+         memset(t.command + 26, 0, 16);
+         t.length = 3 + 39;
++        // Bluetooth 5.x controllers default new resolving-list entries to Network Privacy Mode (0x00), which
++        // silently drops advertisements using the peer's Identity Address (e.g. BLE mice with a Public address).
++        // Device Privacy Mode (0x01) accepts both RPAs and the peer's Identity Address (Core Spec Vol 6 Part B 4.7).
++        t.privacyCommand[0] = uint8_t(kOpPrivacyMode & 0xff);
++        t.privacyCommand[1] = uint8_t(kOpPrivacyMode >> 8);
++        t.privacyCommand[2] = 8;
++        t.privacyCommand[3] = t.command[3];
++        memcpy(t.privacyCommand + 4, t.command + 4, 6);
++        t.privacyCommand[10] = kPrivacyModeDevice;
++        t.privacyLength = 3 + 8;
+         t.kind = kIrkAdd;
+         return t;
+     case kIrkSubRemove:
+@@ -92,18 +119,21 @@ inline IrkTranslation translateIrkCommand(const uint8_t *cmd, size_t len) {
+     }
+ }
+ 
+-// The command sent in the vendor command's place, and the Command Complete bluetoothd gets back for it.
++// The command sent in the vendor command's place when nothing real goes out (kIrkSkip, kIrkUnknown, or failed send),
++// and LE Set Address Resolution Enable(1) sent on the first add.
+ static const uint8_t kIrkMarker[3] = {uint8_t(kOpReadLocalVersion & 0xff), uint8_t(kOpReadLocalVersion >> 8), 0};
++static const uint8_t kIrkEnable[4] = {uint8_t(kOpResolutionEnable & 0xff), uint8_t(kOpResolutionEnable >> 8), 1, 1};
+ 
+-// If event is the Command Complete of the marker, rewrites it in place into 0xFCE9's with the given status,
++// If event is the Command Complete of expectedOpcode, rewrites it in place into 0xFCE9's with the given status,
+ // sets *matched (if non-null) to true, and returns the new length (6); otherwise returns length unchanged.
+ // num_hci_command_packets is kept.
+-inline size_t rewriteIrkMarker(uint8_t *event, size_t length, uint8_t status, bool *matched = nullptr) {
++inline size_t rewriteIrkMarker(uint8_t *event, size_t length, uint8_t status, bool *matched = nullptr,
++                               uint16_t expectedOpcode = kOpReadLocalVersion) {
+     if (matched)
+         *matched = false;
+     if (!event || length < 6 || event[0] != kEvtCommandComplete || event[1] < 4)
+         return length;
+-    if (uint16_t(event[3] | event[4] << 8) != kOpReadLocalVersion)
++    if (uint16_t(event[3] | event[4] << 8) != expectedOpcode)
+         return length;
+     event[1] = 4;
+     event[3] = uint8_t(kOpVendorLeMeta & 0xff);
+@@ -131,7 +161,9 @@ inline int irkCompletionStatus(const uint8_t *event, size_t length, uint16_t opc
+ struct IrkMarkerQueue {
+     static constexpr uint8_t kCap = 16;
+     uint8_t status[kCap];
++    uint16_t expectedOp[kCap];  // completion opcode rewritten into 0xFCE9 (0x202d, 0x204e, 0x2028, 0x2029, or 0x1001)
+     bool waiting[kCap];         // its standard command's own Command Complete hasn't arrived
++    bool useOwnStatus[kCap];    // true when the rewritten completion itself carries bluetoothd's status (0x2028/0x2029)
+     uint8_t head, count;
+     uint32_t generation;
+     uint32_t refused, missed;   // non-zero answers passed on; markers answered before their command's completion
+@@ -141,22 +173,55 @@ struct IrkMarkerSlot {
+     uint32_t generation;
+ };
+ 
+-inline IrkMarkerSlot reserveIrkMarker(IrkMarkerQueue &q, bool waitForCommand) {
++inline IrkMarkerSlot reserveIrkMarker(IrkMarkerQueue &q, bool waitForCommand,
++                                      uint16_t expectedOp = kOpReadLocalVersion, bool useOwnStatus = false) {
+     if (q.count >= IrkMarkerQueue::kCap)
+         return {-1, q.generation};
+     const int index = (q.head + q.count) % IrkMarkerQueue::kCap;
+     q.status[index] = 0x00;
++    q.expectedOp[index] = expectedOp;
+     q.waiting[index] = waitForCommand;
++    q.useOwnStatus[index] = useOwnStatus;
+     ++q.count;
+     return {index, q.generation};
+ }
+ 
+ // The sender's own answer for its slot (0x1f when the command couldn't be sent, 0x11 for an unknown sub-op).
+-inline void settleIrkMarker(IrkMarkerQueue &q, IrkMarkerSlot slot, uint8_t status) {
++inline void settleIrkMarker(IrkMarkerQueue &q, IrkMarkerSlot slot, uint8_t status, uint16_t expectedOp = 0) {
+     if (slot.index < 0 || slot.generation != q.generation)
+         return;
+     q.status[slot.index] = status;
+     q.waiting[slot.index] = false;
++    q.useOwnStatus[slot.index] = false;
++    if (expectedOp)
++        q.expectedOp[slot.index] = expectedOp;
++}
++
++// If event is the Command Complete of the oldest queued request's final command, rewrites it in place into
++// 0xFCE9's (carrying either the stored status or, when useOwnStatus is set, event[5] itself), pops the slot,
++// updates refused/missed, sets *matched = true, and returns 6; otherwise returns length unchanged.
++inline size_t rewriteIrkQueueHead(IrkMarkerQueue &q, uint8_t *event, size_t length, bool *matched = nullptr) {
++    if (matched)
++        *matched = false;
++    if (!q.count || !event || length < 6 || event[0] != kEvtCommandComplete || event[1] < 4)
++        return length;
++    const uint8_t idx = q.head;
++    if (uint16_t(event[3] | event[4] << 8) != q.expectedOp[idx])
++        return length;
++    const uint8_t answer = q.useOwnStatus[idx] ? event[5] : q.status[idx];
++    if (!q.useOwnStatus[idx] && q.waiting[idx])
++        ++q.missed;
++    else if (answer)
++        ++q.refused;
++    q.head = uint8_t((q.head + 1) % IrkMarkerQueue::kCap);
++    --q.count;
++    event[1] = 4;
++    event[3] = uint8_t(kOpVendorLeMeta & 0xff);
++    event[4] = uint8_t(kOpVendorLeMeta >> 8);
++    event[5] = answer;
++    if (matched)
++        *matched = true;
++    return 6;
+ }
+ 
+ // A Command Complete of LE Add/Remove/Clear Resolving List: its status goes to the oldest waiting slot. Returns the
+diff --git a/BTLEAdvFixup/kern_start.cpp b/BTLEAdvFixup/kern_start.cpp
+index 3c97f95..1661b60 100644
+--- a/BTLEAdvFixup/kern_start.cpp
++++ b/BTLEAdvFixup/kern_start.cpp
+@@ -40,13 +40,14 @@ static uint32_t localKeysPages {};
+ // knows). The translation state is atomic: written by the command thread, read on the USB workloop.
+ static bool patchIrkList {};
+ static uint32_t irkPages {};
+-static uint32_t irkAdds {}, irkRemoves {}, irkClears {}, irkUnknown {}, irkSendFailures {}, irkResolutionSent {};
++static uint32_t irkAdds {}, irkRemoves {}, irkClears {}, irkUnknown {}, irkSkippedZero {}, irkSendFailures {};
++static uint32_t irkPrivacySent {}, irkResolutionSent {};
+ static uint32_t irkMarkers {}, irkMarkersRewritten {}, irkMarkersExpired {};
+ static BTLEAdv::IrkMarkerQueue irkQueue {};           // answers owed to bluetoothd, oldest first (under lengthLock)
+ static uint32_t irkRefusedSeen {}, irkMissedSeen {};
+ static uint64_t irkMarkerSinceNs {};                   // when the oldest pending one went out
+ static bool irkResolutionOn {};                  // LE Set Address Resolution Enable(1) sent since the last reset
+-static int32_t irkLastAddStatus = -1, irkLastResolutionStatus = -1;   // the controller's own answers
++static int32_t irkLastAddStatus = -1, irkLastPrivacyStatus = -1, irkLastResolutionStatus = -1;   // the controller's own answers
+ static constexpr uint64_t kIrkMarkerExpiryNs = 2000000000ULL;
+ 
+ // The original bytes of every bluetoothd page a kext patched, for APFS's integrity check (BTLEAdvVerify.hpp, #62).
+@@ -268,6 +269,7 @@ static void publishVerify(thread_call_param_t, thread_call_param_t) {
+     if (patchIrkList) {
+         noteHook("BTLEAdvIrkPatches", __atomic_load_n(&irkPages, __ATOMIC_RELAXED));
+         noteHook("BTLEAdvIrkLastAddStatus", uint32_t(__atomic_load_n(&irkLastAddStatus, __ATOMIC_RELAXED)));
++        noteHook("BTLEAdvIrkPrivacyStatus", uint32_t(__atomic_load_n(&irkLastPrivacyStatus, __ATOMIC_RELAXED)));
+         noteHook("BTLEAdvIrkResolutionStatus", uint32_t(__atomic_load_n(&irkLastResolutionStatus, __ATOMIC_RELAXED)));
+     }
+ }
+@@ -344,11 +346,12 @@ static void publishAdvLog() {
+     IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvAdvLog", ring);
+ }
+ 
+-// -btleadvirklist: bluetoothd's 0xFCE9 IRK command (BTLEAdvIrk.hpp). The standard command goes out first, from this
+-// thread (and LE Set Address Resolution Enable after the first add); then bluetoothd's own request carries the
+-// marker in place of the vendor command, so its completion, rewritten on the event pipe, answers bluetoothd with
+-// the status the controller gave the standard command (BTLEAdvIrk.hpp IrkMarkerQueue). The vendor command never
+-// reaches the controller.
++// -btleadvirklist: bluetoothd's 0xFCE9 IRK command (BTLEAdvIrk.hpp). Preceding standard commands go out first,
++// from this thread (LE Add Resolving List and, on the first add, LE Set Privacy Mode = Device Privacy Mode); then
++// bluetoothd's own request carries the final real command (LE Set Address Resolution Enable on the first add,
++// LE Set Privacy Mode on later adds, or LE Remove/Clear on remove/clear — or the 0x1001 marker when no real
++// command goes out), whose Command Complete is rewritten into 0xFCE9's on the event pipe (BTLEAdvIrk.hpp
++// IrkMarkerQueue). The vendor command never reaches the controller.
+ struct IrkMarkerCompletion {
+     IOUSBHostCompletion original;
+     IOBufferMemoryDescriptor *buffer;
+@@ -373,11 +376,38 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
+                                    IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
+                                    uint32_t timeout, const uint8_t *hci, size_t hciLength) {
+     const BTLEAdv::IrkTranslation t = BTLEAdv::translateIrkCommand(hci, hciLength);
+-    // The marker goes out in its own buffer: IOBluetoothHostControllerUSBTransport passes a read-only
+-    // IOMemoryDescriptor, so writing the marker into bluetoothd's descriptor returns 0 bytes. Everything that can
+-    // fail is set up before the standard command goes out, so a failure here sends the controller nothing.
+-    auto *markerBuf = IOBufferMemoryDescriptor::withBytes(BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker),
+-                                                          kIODirectionOut);
++    // Carry the last real command in bluetoothd's own request so its Command Complete can be rewritten into
++    // 0xFCE9's. This caps the burst at <= 3 commands on the first add (0x2027, 0x204e, 0x202d), 2 on later adds
++    // (0x2027, 0x204e), and 1 on remove/clear (0x2028/0x2029), avoiding Intel AX201's 3-command EP0 burst limit
++    // (a 4th back-to-back 0x1001 marker is silently dropped by the controller, causing BD_VSC_LE_META_ADD_IRK_TO_LIST
++    // to time out).
++    const bool wantResolution = t.kind == BTLEAdv::kIrkAdd && !__atomic_load_n(&irkResolutionOn, __ATOMIC_RELAXED);
++    const uint8_t *finalCmd = BTLEAdv::kIrkMarker;
++    size_t finalLen = sizeof(BTLEAdv::kIrkMarker);
++    uint16_t expectedOp = BTLEAdv::kOpReadLocalVersion;
++    bool waitForCommand = false;
++    bool useOwnStatus = false;
++    if (t.kind == BTLEAdv::kIrkAdd) {
++        waitForCommand = true;
++        if (wantResolution) {
++            finalCmd = BTLEAdv::kIrkEnable;
++            finalLen = sizeof(BTLEAdv::kIrkEnable);
++            expectedOp = BTLEAdv::kOpResolutionEnable;
++        } else {
++            finalCmd = t.privacyCommand;
++            finalLen = t.privacyLength;
++            expectedOp = BTLEAdv::kOpPrivacyMode;
++        }
++    } else if (t.kind == BTLEAdv::kIrkRemove || t.kind == BTLEAdv::kIrkClear) {
++        finalCmd = t.command;
++        finalLen = t.length;
++        expectedOp = BTLEAdv::hciOpcode(t.command, t.length);
++        useOwnStatus = true;
++    }
++    // The final command goes out in its own buffer: IOBluetoothHostControllerUSBTransport passes a read-only
++    // IOMemoryDescriptor, so writing into bluetoothd's descriptor returns 0 bytes. Everything that can fail is
++    // set up before any extra command goes out, so a failure here sends the controller nothing.
++    auto *markerBuf = IOBufferMemoryDescriptor::withBytes(finalCmd, finalLen, kIODirectionOut);
+     const bool prepared = markerBuf && markerBuf->prepare(kIODirectionOut) == kIOReturnSuccess;
+     IrkMarkerCompletion *ctx = (prepared && completion) ?
+         static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
+@@ -389,11 +419,11 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
+         noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+         return kIOReturnNoMemory;
+     }
+-    // The answer's slot, before the standard command: the controller can answer it before sendExtra returns.
++    // The answer's slot, before any command goes out: the controller can answer before sendExtra returns.
+     BTLEAdv::IrkMarkerSlot slot {-1, 0};
+     if (lengthLock) {
+         IOSimpleLockLock(lengthLock);
+-        slot = BTLEAdv::reserveIrkMarker(irkQueue, t.length != 0);
++        slot = BTLEAdv::reserveIrkMarker(irkQueue, waitForCommand, expectedOp, useOwnStatus);
+         if (slot.index >= 0 && irkQueue.count == 1)
+             irkMarkerSinceNs = nowNanoseconds();
+         IOSimpleLockUnlock(lengthLock);
+@@ -406,43 +436,45 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
+         noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+         return kIOReturnNoResources;
+     }
+-    // Unsupported Feature or Parameter Value for a sub-op this doesn't know, Unspecified Error for a failed send;
+-    // otherwise the slot waits for the controller's own answer to the standard command.
+-    uint8_t settle = 0;
+-    if (t.length) {
++    bool fallbackMarker = false;
++    if (t.kind == BTLEAdv::kIrkAdd) {
+         const IOReturn sent = sendExtra(that, provider, request, t.command, t.length, timeout);
+         if (sent != kIOReturnSuccess) {
+-            settle = 0x1f;
+             noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+-        } else if (t.kind == BTLEAdv::kIrkAdd) {
+-            noteHook("BTLEAdvIrkAdds", bumpCounter(irkAdds));
+-        } else if (t.kind == BTLEAdv::kIrkRemove) {
+-            noteHook("BTLEAdvIrkRemoves", bumpCounter(irkRemoves));
++            // 0x2027 couldn't be sent: fall back to the 3-byte 0x1001 marker and answer 0x1f.
++            markerBuf->writeBytes(0, BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker));
++            finalLen = sizeof(BTLEAdv::kIrkMarker);
++            fallbackMarker = true;
++            IOSimpleLockLock(lengthLock);
++            BTLEAdv::settleIrkMarker(irkQueue, slot, 0x1f, BTLEAdv::kOpReadLocalVersion);
++            IOSimpleLockUnlock(lengthLock);
+         } else {
+-            noteHook("BTLEAdvIrkClears", bumpCounter(irkClears));
+-        }
+-        if (sent == kIOReturnSuccess && t.kind == BTLEAdv::kIrkAdd && !__atomic_load_n(&irkResolutionOn, __ATOMIC_RELAXED)) {
+-            static const uint8_t enable[4] = {uint8_t(BTLEAdv::kOpResolutionEnable & 0xff),
+-                                              uint8_t(BTLEAdv::kOpResolutionEnable >> 8), 1, 1};
+-            if (sendExtra(that, provider, request, enable, sizeof(enable), timeout) == kIOReturnSuccess) {
+-                __atomic_store_n(&irkResolutionOn, true, __ATOMIC_RELAXED);
+-                noteHook("BTLEAdvIrkResolutionSent", bumpCounter(irkResolutionSent));
+-            } else {
+-                noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
++            noteHook("BTLEAdvIrkAdds", bumpCounter(irkAdds));
++            // On the first add, 0x202d travels in orig_device_request below, so send 0x204e (Device Privacy Mode)
++            // ahead of it now. On later adds, 0x204e itself travels in orig_device_request below.
++            if (wantResolution && t.privacyLength) {
++                if (sendExtra(that, provider, request, t.privacyCommand, t.privacyLength, timeout) == kIOReturnSuccess)
++                    noteHook("BTLEAdvIrkPrivacySent", bumpCounter(irkPrivacySent));
++                else
++                    noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+             }
+         }
+-    } else {
+-        settle = 0x11;
++    } else if (t.kind == BTLEAdv::kIrkSkip) {
++        noteHook("BTLEAdvIrkSkippedZero", bumpCounter(irkSkippedZero));
++    } else if (t.kind == BTLEAdv::kIrkUnknown) {
+         noteHook("BTLEAdvIrkUnknown", bumpCounter(irkUnknown));
+-    }
+-    if (settle) {
+         IOSimpleLockLock(lengthLock);
+-        BTLEAdv::settleIrkMarker(irkQueue, slot, settle);
++        BTLEAdv::settleIrkMarker(irkQueue, slot, 0x11, BTLEAdv::kOpReadLocalVersion);
+         IOSimpleLockUnlock(lengthLock);
+     }
++    // Mark resolution enabled before submitting 0x202d so an early refusal completion (irkRes > 0) can clear it
++    // without being overwritten when orig_device_request returns.
++    const bool sendingResolution = wantResolution && !fallbackMarker;
++    if (sendingResolution)
++        __atomic_store_n(&irkResolutionOn, true, __ATOMIC_RELAXED);
+     StandardUSB::DeviceRequest markerRequest = request;
+-    markerRequest.wLength = sizeof(BTLEAdv::kIrkMarker);
+-    unsigned int markerLength = sizeof(BTLEAdv::kIrkMarker);
++    markerRequest.wLength = uint16_t(finalLen);
++    unsigned int markerLength = uint32_t(finalLen);
+     IOUSBHostCompletion *markerCompletion = nullptr;
+     if (completion) {
+         ctx->original = *completion;
+@@ -464,11 +496,25 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
+         IOFree(ctx, sizeof(*ctx));
+     }
+     if (result != kIOReturnSuccess) {
++        if (sendingResolution)
++            __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+         IOSimpleLockLock(lengthLock);
+         BTLEAdv::dropIrkMarker(irkQueue, slot);
+         if (!irkQueue.count)
+             irkMarkerSinceNs = 0;
+         IOSimpleLockUnlock(lengthLock);
++        noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
++    } else if (!fallbackMarker) {
++        if (t.kind == BTLEAdv::kIrkAdd) {
++            if (sendingResolution)
++                noteHook("BTLEAdvIrkResolutionSent", bumpCounter(irkResolutionSent));
++            else
++                noteHook("BTLEAdvIrkPrivacySent", bumpCounter(irkPrivacySent));
++        } else if (t.kind == BTLEAdv::kIrkRemove) {
++            noteHook("BTLEAdvIrkRemoves", bumpCounter(irkRemoves));
++        } else if (t.kind == BTLEAdv::kIrkClear) {
++            noteHook("BTLEAdvIrkClears", bumpCounter(irkClears));
++        }
+     }
+     if (result == kIOReturnSuccess && !completion)
+         length = uint32_t(hciLength);
+@@ -721,24 +767,24 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
+             IOSimpleLockLock(lengthLock);
+             size_t rewritten = size;
+             bool irkRewrote = false;
+-            int irkAdd = -1, irkRes = -1;
++            int irkAdd = -1, irkPriv = -1, irkRes = -1;
+             uint32_t irkRefused = 0, irkMissed = 0;
+             if (patchIrkList) {
++                // Capture controller statuses before rewriteIrkQueueHead overwrites the opcode in place.
++                irkAdd = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolvingAdd);
++                irkPriv = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpPrivacyMode);
++                irkRes = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolutionEnable);
++                if (irkRes > 0)   // refused (e.g. 0x0c while scanning): tried again at the next add
++                    __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+                 if (irkQueue.count) {
+-                    // -btleadvirklist: the marker's completion becomes the vendor command's, carrying the answer
+-                    // the controller gave its standard command. Those completions pass through too.
+-                    rewritten = BTLEAdv::rewriteIrkMarker(event, size, irkQueue.status[irkQueue.head], &irkRewrote);
+-                    uint8_t taken = 0;
+-                    if (irkRewrote && BTLEAdv::takeIrkMarker(irkQueue, taken))
++                    // -btleadvirklist: the head slot's final command completion becomes 0xFCE9's, carrying the
++                    // status the controller gave the standard command.
++                    rewritten = BTLEAdv::rewriteIrkQueueHead(irkQueue, event, size, &irkRewrote);
++                    if (irkRewrote)
+                         irkMarkerSinceNs = irkQueue.count ? nowNanoseconds() : 0;
+                 }
+-                if (!irkRewrote) {
++                if (!irkRewrote)
+                     (void)BTLEAdv::noteIrkCommandCompletion(irkQueue, event, size);
+-                    irkAdd = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolvingAdd);
+-                    irkRes = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolutionEnable);
+-                    if (irkRes > 0)   // refused (e.g. 0x0c while scanning): tried again at the next add
+-                        __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+-                }
+                 irkRefused = irkQueue.refused;
+                 irkMissed = irkQueue.missed;
+             }
+@@ -756,6 +802,10 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
+                 __atomic_store_n(&irkLastAddStatus, irkAdd, __ATOMIC_RELAXED);
+                 noteHook("BTLEAdvIrkLastAddStatus", uint32_t(irkAdd));
+             }
++            if (irkPriv >= 0) {
++                __atomic_store_n(&irkLastPrivacyStatus, irkPriv, __ATOMIC_RELAXED);
++                noteHook("BTLEAdvIrkPrivacyStatus", uint32_t(irkPriv));
++            }
+             if (irkRes >= 0) {
+                 __atomic_store_n(&irkLastResolutionStatus, irkRes, __ATOMIC_RELAXED);
+                 noteHook("BTLEAdvIrkResolutionStatus", uint32_t(irkRes));
+diff --git a/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp b/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
+index cd63aae..b8ecc8a 100644
+--- a/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
++++ b/ForbiddenItlwm/AirportItlwmSkywalkInterface.hpp
+@@ -137,7 +137,8 @@ public:
+     IOReturn setDBRG_ENTROPY(apple80211_drbg_entropy*) override { return kIOReturnUnsupported; }
+     IOReturn setSDB_ENABLE(apple80211_sdb_enable*) override { return kIOReturnUnsupported; }
+ #if __IO80211_TARGET != __MAC_15_2
+-    IOReturn setBTCOEX_EXT_PROFILE(apple80211_btcoex_ext_profile*) override { return kIOReturnUnsupported; }
++    // Acknowledged only: opaque BTCoex profile hint; prevents airportd UCMProfile -536870201 wake storms.
++    IOReturn setBTCOEX_EXT_PROFILE(apple80211_btcoex_ext_profile*) override { return kIOReturnSuccess; }
+     IOReturn setDEVICE_ORIENTATION(apple80211_device_orientation*) override { return kIOReturnUnsupported; }
+     IOReturn setACCESSORY_STATE(apple80211_device_accessory_info*) override { return kIOReturnUnsupported; }
+     // Acknowledged only: the payload is opaque here and never read (#85, from ann0see's diff).
+@@ -371,8 +372,8 @@ public:
+     virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+     virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+     virtual IOReturn setTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+-    virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+-    virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
++    virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnSuccess; }
++    virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnSuccess; }
+     virtual IOReturn setTHERMAL_INDEX(apple80211_thermal_index_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+     virtual IOReturn setBTCOEX_2G_CHAIN_DISABLE(apple80211_btcoex_2g_chain_disable *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+     virtual IOReturn setPOWER_BUDGET(apple80211_power_budget_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+diff --git a/tests/btleadv_irk.cpp b/tests/btleadv_irk.cpp
+index 5f0af5f..7916ee0 100644
+--- a/tests/btleadv_irk.cpp
++++ b/tests/btleadv_irk.cpp
+@@ -19,23 +19,41 @@ int main() {
+     assert(t.command[3] == 0 && !memcmp(t.command + 4, addr, 6));
+     for (int i = 0; i < 16; ++i) assert(t.command[10 + i] == 0xa0 + i);
+     for (int i = 0; i < 16; ++i) assert(t.command[26 + i] == 0);   // local IRK zero
++    // Paired Device Privacy Mode command (0x204e): public identity, same address, mode = 0x01 (Device Privacy)
++    assert(t.privacyLength == 11);
++    assert(t.privacyCommand[0] == 0x4e && t.privacyCommand[1] == 0x20 && t.privacyCommand[2] == 8);
++    assert(t.privacyCommand[3] == 0 && !memcmp(t.privacyCommand + 4, addr, 6) && t.privacyCommand[10] == kPrivacyModeDevice);
+     add[20] = 1;                                   // random static identity
+-    assert(translateIrkCommand(add, sizeof(add)).command[3] == 1);
++    t = translateIrkCommand(add, sizeof(add));
++    assert(t.command[3] == 1 && t.privacyLength == 11 && t.privacyCommand[3] == 1 && t.privacyCommand[10] == 0x01);
+     add[20] = 7;                                   // anything non-zero is random, as bluetoothd's bool
+-    assert(translateIrkCommand(add, sizeof(add)).command[3] == 1);
++    t = translateIrkCommand(add, sizeof(add));
++    assert(t.command[3] == 1 && t.privacyLength == 11 && t.privacyCommand[3] == 1 && t.privacyCommand[10] == 0x01);
++
++    // add with all-zero peer IRK: skipped (answered with success, nothing sent to resolving list)
++    uint8_t zeroAdd[3 + 24] = {0xe9, 0xfc, 24, 0x02};
++    zeroAdd[20] = 0;
++    memcpy(zeroAdd + 21, addr, 6);
++    t = translateIrkCommand(zeroAdd, sizeof(zeroAdd));
++    assert(t.kind == kIrkSkip && t.length == 0 && t.privacyLength == 0);
++    // A single non-zero byte in the IRK makes it a real add.
++    zeroAdd[19] = 0x01;
++    t = translateIrkCommand(zeroAdd, sizeof(zeroAdd));
++    assert(t.kind == kIrkAdd && t.length == 42 && t.privacyLength == 11);
+ 
+     // remove: 03 | type | addr
+     uint8_t rem[3 + 8] = {0xe9, 0xfc, 8, 0x03, 0x00};
+     memcpy(rem + 5, addr, 6);
+     t = translateIrkCommand(rem, sizeof(rem));
+-    assert(t.kind == kIrkRemove && t.length == 10);
++    assert(t.kind == kIrkRemove && t.length == 10 && t.privacyLength == 0);
+     assert(t.command[0] == 0x28 && t.command[1] == 0x20 && t.command[2] == 7 && t.command[3] == 0);
+     assert(!memcmp(t.command + 4, addr, 6));
+ 
+     // clear: 04
+     const uint8_t clr[4] = {0xe9, 0xfc, 1, 0x04};
+     t = translateIrkCommand(clr, sizeof(clr));
+-    assert(t.kind == kIrkClear && t.length == 3 && t.command[0] == 0x29 && t.command[1] == 0x20 && t.command[2] == 0);
++    assert(t.kind == kIrkClear && t.length == 3 && t.privacyLength == 0 &&
++           t.command[0] == 0x29 && t.command[1] == 0x20 && t.command[2] == 0);
+ 
+     // Not ours: other opcodes pass.
+     const uint8_t reset[3] = {0x03, 0x0c, 0};
+@@ -47,7 +65,7 @@ int main() {
+     // 0xFCE9 but not a sub-op this knows, or truncated: unknown (sent nowhere, answered "unsupported").
+     const uint8_t fast[4] = {0xe9, 0xfc, 1, 0x05};
+     t = translateIrkCommand(fast, sizeof(fast));
+-    assert(t.kind == kIrkUnknown && t.length == 0);
++    assert(t.kind == kIrkUnknown && t.length == 0 && t.privacyLength == 0);
+     uint8_t shortAdd[3 + 24];
+     memcpy(shortAdd, add, sizeof(shortAdd));
+     shortAdd[2] = 23;
+@@ -83,6 +101,11 @@ int main() {
+     uint8_t refused[6] = {0x0e, 4, 0x01, 0x2d, 0x20, 0x0c};
+     assert(irkCompletionStatus(refused, sizeof(refused), kOpResolutionEnable) == 0x0c);
+     assert(irkCompletionStatus(refused, sizeof(refused), kOpResolvingAdd) == -1);
++    uint8_t privOkEv[6] = {0x0e, 4, 0x01, 0x4e, 0x20, 0x00};
++    uint8_t privRefusedEv[6] = {0x0e, 4, 0x01, 0x4e, 0x20, 0x0c};
++    assert(irkCompletionStatus(privOkEv, sizeof(privOkEv), kOpPrivacyMode) == 0x00);
++    assert(irkCompletionStatus(privRefusedEv, sizeof(privRefusedEv), kOpPrivacyMode) == 0x0c);
++    assert(irkCompletionStatus(privOkEv, sizeof(privOkEv), kOpResolvingAdd) == -1);
+     assert(irkCompletionStatus(tiny, sizeof(tiny), kOpReadLocalVersion) == -1);
+     // The answer bluetoothd gets is the controller's: a refused add (0x0c) reaches it as 0x0c, not as success.
+     {
+@@ -92,6 +115,7 @@ int main() {
+         const uint8_t removeOk[6] = {0x0e, 4, 0x01, 0x28, 0x20, 0x00};
+         const uint8_t clearRefused[6] = {0x0e, 4, 0x01, 0x29, 0x20, 0x0c};
+         const uint8_t enableOk[6] = {0x0e, 4, 0x01, 0x2d, 0x20, 0x00};
++        const uint8_t privacyOk[6] = {0x0e, 4, 0x01, 0x4e, 0x20, 0x00};
+         uint8_t s = 0xff;
+         // Nothing pending: a resolving-list completion this didn't ask for is ignored, no marker to take.
+         assert(noteIrkCommandCompletion(q, addRefused, 6) == -1 && !takeIrkMarker(q, s));
+@@ -100,9 +124,14 @@ int main() {
+         IrkMarkerSlot a = reserveIrkMarker(q, true);
+         assert(a.index >= 0 && q.count == 1 && irkWantsEvents(q));    // reserved before the command goes out
+         assert(noteIrkCommandCompletion(q, enableOk, 6) == -1);       // 0x202d's completion isn't the add's
++        assert(noteIrkCommandCompletion(q, privacyOk, 6) == -1);      // 0x204e's completion isn't the add's
+         assert(noteIrkCommandCompletion(q, addRefused, 6) == 0x0c);
+         assert(takeIrkMarker(q, s) && s == 0x0c && q.refused == 1 && q.missed == 0 && q.count == 0);
+         assert(!irkWantsEvents(q));                                     // answered: back to passing reads through
++        // Skipped all-zero IRK add: reserved with waitForCommand = false, answered with 0x00 (neither refused nor missed).
++        a = reserveIrkMarker(q, false);
++        assert(a.index >= 0 && irkWantsEvents(q) && takeIrkMarker(q, s) && s == 0x00 && q.refused == 1 && q.missed == 0 && q.count == 0);
++        assert(!irkWantsEvents(q));
+         // Two in flight, answered in order: each slot gets its own command's status.
+         a = reserveIrkMarker(q, true);
+         IrkMarkerSlot b = reserveIrkMarker(q, true);
+@@ -147,6 +176,62 @@ int main() {
+             assert(takeIrkMarker(q, s) && s == 0x00);
+         assert(takeIrkMarker(q, s) && s == 0x0c && q.count == 0);
+     }
++    // Rewriting the final real command's own completion into 0xFCE9 (<= 3 cmds per add, 1 per remove/clear).
++    {
++        IrkMarkerQueue q {};
++        bool m = false;
++        assert(!irkWantsEvents(q));
++        // 1st add: 0x2027 -> 0x204e -> 0x202d (rewritten to 0xFCE9 with 0x2027's status).
++        IrkMarkerSlot s0 = reserveIrkMarker(q, true, kOpResolutionEnable, false);
++        assert(s0.index >= 0 && q.count == 1 && irkWantsEvents(q));
++        uint8_t evAdd[6] = {0x0e, 4, 0x01, 0x27, 0x20, 0x00};
++        uint8_t evPriv[6] = {0x0e, 4, 0x01, 0x4e, 0x20, 0x00};
++        uint8_t evEn[6] = {0x0e, 4, 0x01, 0x2d, 0x20, 0x00};
++        assert(rewriteIrkQueueHead(q, evAdd, 6, &m) == 6 && !m);
++        assert(noteIrkCommandCompletion(q, evAdd, 6) == 0x00 && irkWantsEvents(q));
++        assert(rewriteIrkQueueHead(q, evPriv, 6, &m) == 6 && !m);
++        assert(noteIrkCommandCompletion(q, evPriv, 6) == -1 && irkWantsEvents(q));
++        assert(rewriteIrkQueueHead(q, evEn, 6, &m) == 6 && m && evEn[3] == 0xe9 && evEn[4] == 0xfc && evEn[5] == 0x00);
++        assert(q.count == 0 && q.refused == 0 && q.missed == 0 && !irkWantsEvents(q));
++
++        // 2nd add refused by controller (0x0c on 0x2027, 0x204e rewritten carrying 0x0c).
++        s0 = reserveIrkMarker(q, true, kOpPrivacyMode, false);
++        uint8_t evAddRef[6] = {0x0e, 4, 0x01, 0x27, 0x20, 0x0c};
++        uint8_t evPriv2[6] = {0x0e, 4, 0x01, 0x4e, 0x20, 0x00};
++        assert(rewriteIrkQueueHead(q, evAddRef, 6, &m) == 6 && !m);
++        assert(noteIrkCommandCompletion(q, evAddRef, 6) == 0x0c);
++        assert(rewriteIrkQueueHead(q, evPriv2, 6, &m) == 6 && m && evPriv2[3] == 0xe9 && evPriv2[4] == 0xfc && evPriv2[5] == 0x0c);
++        assert(q.count == 0 && q.refused == 1 && q.missed == 0 && !irkWantsEvents(q));
++
++        // Remove (0x2028) followed by Add (0x204e): remove uses its own status and pops before add's 0x2027.
++        IrkMarkerSlot sRem = reserveIrkMarker(q, false, kOpResolvingRemove, true);
++        IrkMarkerSlot sAdd = reserveIrkMarker(q, true, kOpPrivacyMode, false);
++        assert(sRem.index >= 0 && sAdd.index >= 0 && q.count == 2);
++        uint8_t evRem[6] = {0x0e, 4, 0x01, 0x28, 0x20, 0x0c};
++        assert(rewriteIrkQueueHead(q, evRem, 6, &m) == 6 && m && evRem[3] == 0xe9 && evRem[4] == 0xfc && evRem[5] == 0x0c);
++        assert(q.count == 1 && q.refused == 2 && q.waiting[sAdd.index] && irkWantsEvents(q));
++        uint8_t evAddOk[6] = {0x0e, 4, 0x01, 0x27, 0x20, 0x00};
++        uint8_t evPrivOk[6] = {0x0e, 4, 0x01, 0x4e, 0x20, 0x00};
++        assert(rewriteIrkQueueHead(q, evAddOk, 6, &m) == 6 && !m && noteIrkCommandCompletion(q, evAddOk, 6) == 0);
++        assert(rewriteIrkQueueHead(q, evPrivOk, 6, &m) == 6 && m && evPrivOk[3] == 0xe9 && evPrivOk[4] == 0xfc && evPrivOk[5] == 0x00);
++        assert(q.count == 0 && q.missed == 0 && !irkWantsEvents(q));
++
++        // Clear (0x2029) uses its own status (0x00).
++        assert(reserveIrkMarker(q, false, kOpResolvingClear, true).index >= 0);
++        uint8_t evClr[6] = {0x0e, 4, 0x01, 0x29, 0x20, 0x00};
++        assert(rewriteIrkQueueHead(q, evClr, 6, &m) == 6 && m && evClr[3] == 0xe9 && evClr[4] == 0xfc && evClr[5] == 0x00);
++        assert(q.count == 0 && q.refused == 2 && q.missed == 0 && !irkWantsEvents(q));
++
++        // Fallback to 0x1001 marker when sendExtra(0x2027) fails: expectedOp switches to kOpReadLocalVersion.
++        s0 = reserveIrkMarker(q, true, kOpResolutionEnable, false);
++        settleIrkMarker(q, s0, 0x1f, kOpReadLocalVersion);
++        uint8_t evEnNoMatch[6] = {0x0e, 4, 0x01, 0x2d, 0x20, 0x00};
++        assert(rewriteIrkQueueHead(q, evEnNoMatch, 6, &m) == 6 && !m && q.count == 1 && irkWantsEvents(q));
++        uint8_t evMark[14] = {0x0e, 12, 0x01, 0x01, 0x10, 0x00};
++        assert(rewriteIrkQueueHead(q, evMark, sizeof(evMark), &m) == 6 && m &&
++               evMark[3] == 0xe9 && evMark[4] == 0xfc && evMark[5] == 0x1f && q.count == 0 && q.refused == 3 &&
++               !irkWantsEvents(q));
++    }
+     puts("BTLEAdvIrk: FCE9 add/remove/clear translation, unknown sub-ops, marker rewrite, controller's answers: passed (host mocks only)");
+     return 0;
+ }

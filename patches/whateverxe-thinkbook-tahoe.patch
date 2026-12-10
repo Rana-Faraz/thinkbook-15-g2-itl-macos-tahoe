@@ -1,109 +1,3 @@
-diff --git a/WhateverXe/kern_tgl_hang_wake_fix.hpp b/WhateverXe/kern_tgl_hang_wake_fix.hpp
-new file mode 100644
-index 0000000..064cab3
---- /dev/null
-+++ b/WhateverXe/kern_tgl_hang_wake_fix.hpp
-@@ -0,0 +1,100 @@
-+// Tiger Lake IntelAccelerator::gatherKeyRingData(IGHwCsType) CCS0 ForceWake
-+// refcount underflow fix.
-+//
-+// In the pinned AppleIntelTGLGraphics donor, gatherKeyRingData (0x2DBAC) sets
-+// %eax = 0 and %ebx = 4 (FW_DOMAIN_MEDIA_VDBOX0) before dispatching through the
-+// 6-entry relative jump table at 0x2E448:
-+//   [0] RCS0  -> 0x2DC09 (SafeForceWake(true, 1)  ... SafeForceWake(false, 1))
-+//   [1] CCS0  -> 0x2E3D1 (BUG: jumps straight to shared tail without acquiring
-+//                         SafeForceWake(true, 4) or setting a CSB base in %eax;
-+//                         reads BAR+0x0..0x2C then calls SafeForceWake(false, 4),
-+//                         underflowing domain-4 refcount 0 -> -1 and pinning GT
-+//                         ForceWake ON -> 0% RC6 after any GPU reset!)
-+//   [2] BCS0  -> 0x2DDF8 (balanced acquire/release)
-+//   [3] VCS0  -> 0x2DFEA (balanced acquire/release)
-+//   [4] VCS2  -> 0x2E438 (clean epilogue returning false, zero ForceWake calls)
-+//   [5] VECS0 -> 0x2E1DC (balanced acquire/release)
-+//
-+// Redirect entry [1] (CCS0) from 0x2E3D1 (-0x77) to 0x2E438 (-0x10), matching
-+// case 4 (VCS2) clean epilogue return.
-+//
-+// Pure standalone header (no kernel headers) for host CPU unit tests.
-+#ifndef kern_tgl_hang_wake_fix_hpp
-+#define kern_tgl_hang_wake_fix_hpp
-+
-+#include <stddef.h>
-+#include <stdint.h>
-+#include <string.h>
-+
-+namespace TGLHangWakeFix {
-+
-+constexpr uint32_t GatherKeyRingDataOffset = 0x2DBACU;
-+constexpr uint32_t CCS0BadCaseOffset = 0x2E3D1U;
-+constexpr uint32_t EpilogueOffset = 0x2E438U;
-+constexpr uint32_t JumpTableOffset = 0x2E448U;
-+constexpr size_t JumpTableEntries = 6U;
-+constexpr size_t JumpTableBytes = JumpTableEntries * 4U;
-+
-+constexpr uint8_t Prologue[16] {
-+	0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
-+	0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x89, 0xF3
-+};
-+
-+constexpr uint8_t Epilogue[16] {
-+	0x48, 0x83, 0xC4, 0x08, 0x5B, 0x41, 0x5C, 0x41,
-+	0x5D, 0x41, 0x5E, 0x41, 0x5F, 0x5D, 0xC3, 0x90
-+};
-+
-+constexpr uint8_t Find[JumpTableBytes] {
-+	0xC1, 0xF7, 0xFF, 0xFF, // [0] RCS0  -> 0x2DC09
-+	0x89, 0xFF, 0xFF, 0xFF, // [1] CCS0  -> 0x2E3D1 (unbalanced SafeForceWake(false, 4))
-+	0xB0, 0xF9, 0xFF, 0xFF, // [2] BCS0  -> 0x2DDF8
-+	0xA2, 0xFB, 0xFF, 0xFF, // [3] VCS0  -> 0x2DFEA
-+	0xF0, 0xFF, 0xFF, 0xFF, // [4] VCS2  -> 0x2E438 (clean epilogue)
-+	0x94, 0xFD, 0xFF, 0xFF  // [5] VECS0 -> 0x2E1DC
-+};
-+
-+constexpr uint8_t Replace[JumpTableBytes] {
-+	0xC1, 0xF7, 0xFF, 0xFF, // [0] RCS0  -> 0x2DC09
-+	0xF0, 0xFF, 0xFF, 0xFF, // [1] CCS0  -> 0x2E438 (clean epilogue, no ForceWake underflow)
-+	0xB0, 0xF9, 0xFF, 0xFF, // [2] BCS0  -> 0x2DDF8
-+	0xA2, 0xFB, 0xFF, 0xFF, // [3] VCS0  -> 0x2DFEA
-+	0xF0, 0xFF, 0xFF, 0xFF, // [4] VCS2  -> 0x2E438
-+	0x94, 0xFD, 0xFF, 0xFF  // [5] VECS0 -> 0x2E1DC
-+};
-+
-+inline uint32_t readLE32(const uint8_t *p) {
-+	return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-+}
-+
-+inline int32_t readLE32S(const uint8_t *p) {
-+	return static_cast<int32_t>(readLE32(p));
-+}
-+
-+inline bool verifyJumpTableInvariants() {
-+	for (size_t i = 0; i < JumpTableEntries; ++i) {
-+		const int32_t oldRel = readLE32S(Find + i * 4U);
-+		const int32_t newRel = readLE32S(Replace + i * 4U);
-+		const uint32_t oldTarget = static_cast<uint32_t>(static_cast<int32_t>(JumpTableOffset) + oldRel);
-+		const uint32_t newTarget = static_cast<uint32_t>(static_cast<int32_t>(JumpTableOffset) + newRel);
-+		if (i == 1U) {
-+			if (oldTarget != CCS0BadCaseOffset) return false;
-+			if (newTarget != EpilogueOffset) return false;
-+		} else {
-+			if (oldRel != newRel) return false;
-+			if (i == 4U && oldTarget != EpilogueOffset) return false;
-+		}
-+	}
-+	return true;
-+}
-+
-+inline bool matchesDonorBytes(const uint8_t *image, size_t size) {
-+	if (!image || size < JumpTableOffset + JumpTableBytes) return false;
-+	return !memcmp(image + GatherKeyRingDataOffset, Prologue, sizeof(Prologue)) &&
-+		!memcmp(image + EpilogueOffset, Epilogue, sizeof(Epilogue)) &&
-+		!memcmp(image + JumpTableOffset, Find, JumpTableBytes);
-+}
-+
-+} // namespace TGLHangWakeFix
-+
-+#endif
 diff --git a/WhateverXe/kern_tgl_port_map.hpp b/WhateverXe/kern_tgl_port_map.hpp
 index e05624d..4ca4777 100644
 --- a/WhateverXe/kern_tgl_port_map.hpp
@@ -117,129 +11,6 @@ index e05624d..4ca4777 100644
    unsigned count=0;for(unsigned bit=0;bit<4;++bit)count+=(mask>>bit)&1;
    if(count<lanes)return false;
    static const uint32_t table[10][3] {
-diff --git a/WhateverXe/kern_tglva_pitch_fix_policy.hpp b/WhateverXe/kern_tglva_pitch_fix_policy.hpp
-new file mode 100644
-index 0000000..7cfb71d
---- /dev/null
-+++ b/WhateverXe/kern_tglva_pitch_fix_policy.hpp
-@@ -0,0 +1,117 @@
-+// Opt-in (-wex-tglva-pitch-fix) sideband SurfacePitch sanitizer for
-+// IGAccelVideoContext::patch_codechal_command_buffer.
-+//
-+// Root cause in AppleIntelTGLGraphicsVADriver (MhwStateHeapG12::SetSurfaceState):
-+// The MEDIA_SURFACE_STATE builder writes (dwPitch - 1) << 3 into DW2[20:3] before
-+// checking osInterface->bUsesPatchList, and forgets to clear DW2[20:3] before
-+// emitting a PatchList entry (patchOp=1 SurfacePitch, left-shift by 3). Because
-+// AppleIntelTGLGraphics::IGAccelVideoContext::patch_codechal_command_buffer adds
-+// ((real_pitch - 1) << 3) onto entry[2] (base_dw), every MBENC/HME MEDIA_SURFACE_STATE
-+// receives ~2x pitch, corrupting motion estimation and mode decisions.
-+// Clearing bits [20:3] (mask 0x001FFFF8, matching the driver's own 0xFFE00007 mask)
-+// on matching left-shift-3 SurfacePitch entries restores exact pitch while leaving
-+// already-zeroed MFX_SURFACE_STATE decode/PAK entries and fixed VA builds untouched.
-+#ifndef kern_tglva_pitch_fix_policy_hpp
-+#define kern_tglva_pitch_fix_policy_hpp
-+
-+#include <stddef.h>
-+#include <stdint.h>
-+#include <string.h>
-+
-+namespace TGLVAPitchFixPolicy {
-+
-+constexpr const char *BootArg = "-wex-tglva-pitch-fix";
-+constexpr const char *PatchSymbol =
-+	"__ZN19IGAccelVideoContext29patch_codechal_command_bufferER24IOAccelCommandStreamInfoPj";
-+
-+// Verified offsets within IGAccelVideoContext::patch_codechal_command_buffer (Tahoe Graphics 0.4.6):
-+//   +0x000: function prologue + movq %rdx, %r15 (token)
-+//   +0x026: leaq 0x4(%rdx), %rbx; movq 0x628(%rdi), %rax; cmpq %rax, %rbx
-+//   +0x058: leaq 0x18(%r15), %rcx; cmpq %rax, %rcx
-+//   +0x2A5: movl -0x20(%r12), %ecx; addl %eax, %ecx
-+//   +0x2F9: movl -0x14(%r12), %eax; addq $0x14, %r12
-+constexpr size_t SidebandEndOffset = 0x628;
-+constexpr size_t EntryDwords = 5;
-+constexpr size_t EntryBytes = EntryDwords * sizeof(uint32_t); // 0x14
-+constexpr size_t FirstEntryEndOffset = sizeof(uint32_t) + EntryBytes; // 0x18
-+constexpr size_t MaxEntries = 4096;
-+
-+constexpr uint32_t PitchFieldMask = 0x001FFFF8U; // DW2[20:3] 18-bit SurfacePitch
-+constexpr uint32_t PitchClearMask = ~PitchFieldMask; // 0xFFE00007U
-+
-+constexpr size_t OffsetSidebandEndCheck = 0x026;
-+constexpr size_t OffsetFirstEntryCheck = 0x058;
-+constexpr size_t OffsetBaseDwAdd = 0x2A5;
-+constexpr size_t OffsetEntryStride = 0x2F9;
-+
-+constexpr uint8_t PrologueBytes[20] {
-+	0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
-+	0x41, 0x54, 0x53, 0x48, 0x83, 0xEC, 0x58, 0x49, 0x89, 0xD7,
-+};
-+constexpr uint8_t SidebandEndCheckBytes[14] {
-+	0x48, 0x8D, 0x5A, 0x04, 0x48, 0x8B, 0x87, 0x28, 0x06, 0x00, 0x00, 0x48, 0x39, 0xC3,
-+};
-+constexpr uint8_t FirstEntryCheckBytes[7] {
-+	0x49, 0x8D, 0x4F, 0x18, 0x48, 0x39, 0xC1,
-+};
-+constexpr uint8_t BaseDwAddBytes[7] {
-+	0x41, 0x8B, 0x4C, 0x24, 0xE0, 0x01, 0xC1,
-+};
-+constexpr uint8_t EntryStrideBytes[9] {
-+	0x41, 0x8B, 0x44, 0x24, 0xEC, 0x49, 0x83, 0xC4, 0x14,
-+};
-+constexpr size_t MinFunctionSpan = OffsetEntryStride + sizeof(EntryStrideBytes);
-+
-+inline bool matchesPatchFunction(const uint8_t *image, size_t imageSize, size_t symOffset) {
-+	if (!image || symOffset > imageSize || (imageSize - symOffset) < MinFunctionSpan)
-+		return false;
-+	const uint8_t *fn = image + symOffset;
-+	return memcmp(fn, PrologueBytes, sizeof(PrologueBytes)) == 0 &&
-+	       memcmp(fn + OffsetSidebandEndCheck, SidebandEndCheckBytes, sizeof(SidebandEndCheckBytes)) == 0 &&
-+	       memcmp(fn + OffsetFirstEntryCheck, FirstEntryCheckBytes, sizeof(FirstEntryCheckBytes)) == 0 &&
-+	       memcmp(fn + OffsetBaseDwAdd, BaseDwAddBytes, sizeof(BaseDwAddBytes)) == 0 &&
-+	       memcmp(fn + OffsetEntryStride, EntryStrideBytes, sizeof(EntryStrideBytes)) == 0;
-+}
-+
-+// CodecHAL sideband patch entry header (entry[0]):
-+//   bit  0     : valid (1 = active entry, 0 = list terminator)
-+//   bits 3..1  : patchOp (1 = SurfacePitch: value = resource_pitch - 1)
-+//   bits 29..25: shift count (3 for MEDIA_SURFACE_STATE.DW2 / MFX_SURFACE_STATE.DW3)
-+//   bit  30    : shift direction (0 = left shift, 1 = right shift)
-+inline bool isLeftShift3SurfacePitchEntry(uint32_t header) {
-+	return (header & 1U) != 0U &&
-+	       ((header >> 1U) & 0x7U) == 1U &&
-+	       ((header >> 25U) & 0x1FU) == 3U &&
-+	       ((header >> 30U) & 0x1U) == 0U;
-+}
-+
-+inline uint32_t sanitizeSidebandPatchList(uint32_t *token, uintptr_t sidebandEnd) {
-+	if (!token) return 0U;
-+	const uintptr_t tokenAddr = reinterpret_cast<uintptr_t>(token);
-+	if (sidebandEnd < tokenAddr || (sidebandEnd - tokenAddr) < FirstEntryEndOffset)
-+		return 0U;
-+
-+	uint32_t *entry = token + 1;
-+	uint32_t fixed = 0U;
-+	for (size_t i = 0; i < MaxEntries; ++i) {
-+		const uintptr_t entryAddr = reinterpret_cast<uintptr_t>(entry);
-+		if (entryAddr > sidebandEnd || (sidebandEnd - entryAddr) < EntryBytes)
-+			break;
-+		const uint32_t header = entry[0];
-+		if ((header & 1U) == 0U)
-+			break;
-+		if (isLeftShift3SurfacePitchEntry(header)) {
-+			const uint32_t baseDw = entry[2];
-+			if ((baseDw & PitchFieldMask) != 0U) {
-+				entry[2] = baseDw & PitchClearMask;
-+				++fixed;
-+			}
-+		}
-+		entry += EntryDwords;
-+	}
-+	return fixed;
-+}
-+
-+} // namespace TGLVAPitchFixPolicy
-+
-+#endif // kern_tglva_pitch_fix_policy_hpp
 diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
 index 38ffe4b..ad10741 100644
 --- a/WhateverXe/kern_xe.cpp
@@ -495,11 +266,100 @@ index 38ffe4b..ad10741 100644
  				const uint32_t symbols = (rate * 27 + 9) / 10;
  				static uint32_t count {};
  				record[0] = __sync_add_and_fetch(&count, 1);
+diff --git a/WhateverXe/kern_xe_data_access.cpp b/WhateverXe/kern_xe_data_access.cpp
+index d6db1e9..f905ca8 100644
+--- a/WhateverXe/kern_xe_data_access.cpp
++++ b/WhateverXe/kern_xe_data_access.cpp
+@@ -45,6 +45,10 @@ bool allowed(void *vnode, bool executable) {
+             XeDataPolicy::webKitGPU(signingIdentity(process),
+                 platformBinary(process) != 0, signatureValid(process) != 0);
+     }
++    if (client == XeDataPolicy::Client::SimpleHDA) {
++        return platformBinary && signatureValid &&
++            XeDataPolicy::simpleHDAClient(platformBinary(process) != 0, signatureValid(process) != 0);
++    }
+     // The native compiler exception is only needed on Sonoma and later.
+     if (getKernelVersion() < KernelVersion::Sonoma) return false;
+     auto image = executableVnode(process);
+@@ -55,20 +59,20 @@ bool allowed(void *vnode, bool executable) {
+     return !error && XeDataPolicy::service(path, client);
+ }
+ int checkOpen(void *cred, void *vnode, void *label, int mode) {
+-    const int result = originalOpen(cred, vnode, label, mode);
+-    if (result == 1 && XeDataPolicy::readOnly(mode) && allowed(vnode, false)) {
+-        if (OSIncrementAtomic(&readGrants) < 4) SYSLOG("wex", "GPU Data read admitted");
++    // Short-circuit whitelisted read-only GPU/SimpleHDA accesses before Sandbox
++    // logs a deny(1) violation and wakes sandboxd; AMFI runs independently.
++    if (XeDataPolicy::readOnly(mode) && allowed(vnode, false)) {
++        if (OSIncrementAtomic(&readGrants) < 4) SYSLOG("wex", "GPU/Audio Data read admitted");
+         return 0;
+     }
+-    return result;
++    return originalOpen(cred, vnode, label, mode);
+ }
+ int checkMap(void *cred, void *file, void *label, int prot, int flags, uint64_t offset, int *maxprot) {
+-    const int result = originalMap(cred, file, label, prot, flags, offset, maxprot);
+-    if (result == 1 && XeDataPolicy::executeOnly(prot, flags) && allowed(fileVnode(file), true)) {
+-        if (OSIncrementAtomic(&mapGrants) < 4) SYSLOG("wex", "GPU Data executable map admitted");
++    if (XeDataPolicy::executeOnly(prot, flags) && allowed(fileVnode(file), true)) {
++        if (OSIncrementAtomic(&mapGrants) < 4) SYSLOG("wex", "GPU/Audio Data executable map admitted");
+         return 0;
+     }
+-    return result; // Preserve maxprot and every other MAC policy, including AMFI.
++    return originalMap(cred, file, label, prot, flags, offset, maxprot);
+ }
+ }
+ 
 diff --git a/WhateverXe/kern_xe_data_policy.hpp b/WhateverXe/kern_xe_data_policy.hpp
-index 1d8ac9f..ceb4434 100644
+index 1d8ac9f..2ac0037 100644
 --- a/WhateverXe/kern_xe_data_policy.hpp
 +++ b/WhateverXe/kern_xe_data_policy.hpp
-@@ -40,14 +40,21 @@ inline Client clientForFile(const char *path, bool executable) {
+@@ -3,13 +3,16 @@
+ #include <string.h>
+ 
+ namespace XeDataPolicy {
+-enum class Client { None, Compiler, WebKitGPU };
++enum class Client { None, Compiler, WebKitGPU, SimpleHDA };
+ // Identity comes from the running process's kernel code-signing state, never
+ // Info.plist, a basename, or caller-provided metadata. Safari updates and moves
+ // must not require enumerating executable locations.
+ inline bool webKitGPU(const char *identity, bool platformBinary, bool valid) {
+     return platformBinary && valid && identity && !strcmp(identity, "com.apple.WebKit.GPU");
+ }
++inline bool simpleHDAClient(bool platformBinary, bool valid) {
++    return platformBinary && valid;
++}
+ inline bool service(const char *path, Client client = Client::Compiler) {
+     // Compiler access keeps its original exact-path contract. WebKit has no
+     // path-based fallback: even a familiar location must pass signature checks.
+@@ -31,8 +34,26 @@ inline bool file(const char *path, bool executable) {
+     if (!strcmp(path, "MacOS/adapter.dylib") || !strcmp(path, "MacOS/libigc-tgl.dylib")) return true;
+     return !executable && (!strcmp(path, "MacOS/runtime.igc64.bc") || !strcmp(path, "Info.plist"));
+ }
++inline bool simpleHDAFile(const char *path, bool executable) {
++    if (!path) return false;
++    constexpr const char data[] = "/System/Volumes/Data";
++    if (!strncmp(path, data, sizeof(data)-1)) path += sizeof(data)-1;
++    if (!executable && (!strcmp(path, "/Library/Audio/Plug-Ins/SimpleHDA") ||
++        !strcmp(path, "/Library/Audio/Plug-Ins/SimpleHDA/AppleHDAHALPlugIn.bundle") ||
++        !strcmp(path, "/Library/Audio/Plug-Ins/SimpleHDA/AppleHDAHALPlugIn.bundle/Contents") ||
++        !strcmp(path, "/Library/Audio/Plug-Ins/SimpleHDA/AppleHDAHALPlugIn.bundle/Contents/MacOS") ||
++        !strcmp(path, "/Library/Audio/Plug-Ins/SimpleHDA/AppleHDAHALPlugIn.bundle/Contents/_CodeSignature")))
++        return true;
++    constexpr const char dir[] = "/Library/Audio/Plug-Ins/SimpleHDA/AppleHDAHALPlugIn.bundle/Contents/";
++    if (strncmp(path, dir, sizeof(dir)-1)) return false;
++    path += sizeof(dir)-1;
++    if (!strcmp(path, "MacOS/AppleHDAHALPlugIn")) return true;
++    return !executable && (!strcmp(path, "Info.plist") || !strcmp(path, "version.plist") ||
++        !strcmp(path, "_CodeSignature/CodeResources"));
++}
+ inline Client clientForFile(const char *path, bool executable) {
+     if (file(path, executable)) return Client::Compiler;
++    if (simpleHDAFile(path, executable)) return Client::SimpleHDA;
+     // WebKit already permits Data reads; allow executable maps of fixed GPU images.
+     if (!path || !executable) return Client::None;
+     constexpr const char data[] = "/System/Volumes/Data";
+@@ -40,14 +61,21 @@ inline Client clientForFile(const char *path, bool executable) {
      constexpr const char va[] = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
      if (!strncmp(path, va, sizeof(va)-1)) {
          path += sizeof(va)-1;
@@ -524,7 +384,7 @@ index 1d8ac9f..ceb4434 100644
  inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
  inline bool executeOnly(int prot, int flags) {
 diff --git a/tests/xe_data_policy.cpp b/tests/xe_data_policy.cpp
-index c836630..392438c 100644
+index c836630..b8f8391 100644
 --- a/tests/xe_data_policy.cpp
 +++ b/tests/xe_data_policy.cpp
 @@ -31,7 +31,7 @@ int main() {
@@ -545,3 +405,17 @@ index c836630..392438c 100644
          assert(clientForFile((mtl+name).c_str(), true) == Client::WebKitGPU);
          assert(clientForFile(("/System/Volumes/Data"+mtl+name).c_str(), true) == Client::WebKitGPU);
          assert(clientForFile((mtl+name).c_str(), false) == Client::None);
+@@ -68,4 +68,13 @@ int main() {
+     assert(!service("/tmp/com.apple.WebKit.GPU", Client::WebKitGPU));
+     assert(!service(metal, Client::None));
+     assert(clientForFile((base+"MacOS/adapter.dylib").c_str(), true) == Client::Compiler);
++    const std::string shda = "/Library/Audio/Plug-Ins/SimpleHDA/AppleHDAHALPlugIn.bundle";
++    assert(clientForFile(shda.c_str(), false) == Client::SimpleHDA);
++    assert(clientForFile(("/System/Volumes/Data"+shda+"/Contents/Info.plist").c_str(), false) == Client::SimpleHDA);
++    assert(clientForFile((shda+"/Contents/MacOS/AppleHDAHALPlugIn").c_str(), true) == Client::SimpleHDA);
++    assert(clientForFile((shda+"/Contents/Info.plist").c_str(), true) == Client::None);
++    assert(clientForFile((shda+"/Contents/MacOS/other").c_str(), false) == Client::None);
++    assert(simpleHDAClient(true, true));
++    assert(!simpleHDAClient(false, true));
++    assert(!simpleHDAClient(true, false));
+ }

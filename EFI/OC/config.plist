@@ -243,6 +243,13 @@
 	<dict>
 		<key>Add</key>
 		<dict>
+			<key>PciRoot(0x0)/Pci(0x17,0x0)</key>
+			<dict>
+				<key>class-code</key>
+				<data>
+				/////w==
+				</data>
+			</dict>
 			<key>PciRoot(0x0)/Pci(0x1f,0x3)</key>
 			<dict>
 				<key>alc-layout-id</key>
@@ -427,7 +434,7 @@
 				<key>BundlePath</key>
 				<string>CPUFriendDataProvider.kext</string>
 				<key>Comment</key>
-				<string>Custom Tiger Lake i5-1135G7 XCPM profile (400MHz LFM, EPP 0x60/0x40, PerfBias 5)</string>
+				<string>ThinkBook i5-1135G7 XCPM profile (DarkWake/SleepServices disabled)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -499,7 +506,7 @@
 				<key>BundlePath</key>
 				<string>WhateverXe.kext</string>
 				<key>Comment</key>
-				<string>Intel Xe-LP Tiger Lake GPU</string>
+				<string>WhateverXe 0.8.7 (ThinkBook: TGL S0ix/VP9/HEVC + Sandbox short-circuit + SimpleHDA allowlist)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -571,7 +578,7 @@
 				<key>BundlePath</key>
 				<string>RealtekRTL8111.kext</string>
 				<key>Comment</key>
-				<string>Gigabit Ethernet</string>
+				<string>RealtekRTL8111 3.0.4 (ThinkBook: RTL8168H S0ix L1.2/ClkReqEn fix)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -625,7 +632,7 @@
 				<key>BundlePath</key>
 				<string>BTLEAdvFixup.kext</string>
 				<key>Comment</key>
-				<string>BTLEAdvFixup 0.9.12 (Tahoe) - BLE advertising + replaces IntelBTPatcher</string>
+				<string>BTLEAdvFixup 0.9.12 (next-release + PR #162 AX201 Device Privacy / HCI burst cap)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -643,7 +650,7 @@
 				<key>BundlePath</key>
 				<string>ForbiddenItlwm.kext</string>
 				<key>Comment</key>
-				<string>ForbiddenItlwm 0.7.0-beta.3 (Tahoe) - Native Wi-Fi + AWDL/AirDrop</string>
+				<string>ForbiddenItlwm 0.7.0 (next-release + BTCOEX setter ack)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -805,7 +812,7 @@
 				<key>BundlePath</key>
 				<string>S0ixStandby.kext</string>
 				<key>Comment</key>
-				<string>S0ixStandby 0.8.3 - Modern Standby (S0ix) LPS0 _DSM + power management</string>
+				<string>S0ixStandby 0.9.1 (ThinkBook: +O2Micro -s0ixo2pm, +-s0ixnortc)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -1055,7 +1062,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 -allow3d -disablegfxfirmware -nodisplaysleepDC6 -wex-tgl-edp-keep -wex-tgl-s0-csb-resync -wex-g15-vp9 wexg15unimem=3072 -wex-tgl-media-pg -wex-hevc-enc -wex-tglva-pitch-fix -s0ixd3 -s0ixhdapm s0ixhdapg=0 -s0ixwifipm -s0ixpwrbtnwake -s0ixl12 -s0ixclkpm -s0ixlanpm s0ixltrignore=0x44 -btleadv -btleadvlocalkeys -btleadvirklist -btleadvnodupfilter -itlwmwpa3</string>
+				<string>keepsyms=1 -allow3d -disablegfxfirmware -nodisplaysleepDC6 -wex-tgl-edp-keep -wex-tgl-s0-csb-resync -wex-g15-vp9 wexg15unimem=3072 -wex-tgl-media-pg -wex-hevc-enc -wex-tglva-pitch-fix -s0ixd3 -s0ixo2pm -s0ixhdapm s0ixhdapg=0 -s0ixwifipm -s0ixpwrbtnwake -s0ixl12 -s0ixclkpm -s0ixlanpm s0ixltrignore=0x144 -s0ixnortc -s0ixpmcdump -s0ixpcidump -btleadv -btleadvlocalkeys -btleadvirklist -btleadvnodupfilter -itlwmwpa3</string>
 				<key>csr-active-config</key>
 				<data>
 				AwgAAA==
