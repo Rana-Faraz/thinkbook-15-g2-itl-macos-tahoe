@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in
+  off) touch /tmp/tb_audio_bypass; pkill -USR1 TBAudioEngine 2>/dev/null; echo "ThinkBook Speaker DSP: OFF (flat)" ;;
+  on)  rm -f /tmp/tb_audio_bypass; pkill -USR1 TBAudioEngine 2>/dev/null; echo "ThinkBook Speaker DSP: ON (Studio EQ + Dynamics)" ;;
+  *)   [ -f /tmp/tb_audio_bypass ] && echo "DSP: OFF" || echo "DSP: ON" ;;
+esac

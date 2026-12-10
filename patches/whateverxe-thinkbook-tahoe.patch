@@ -1,0 +1,547 @@
+diff --git a/WhateverXe/kern_tgl_hang_wake_fix.hpp b/WhateverXe/kern_tgl_hang_wake_fix.hpp
+new file mode 100644
+index 0000000..064cab3
+--- /dev/null
++++ b/WhateverXe/kern_tgl_hang_wake_fix.hpp
+@@ -0,0 +1,100 @@
++// Tiger Lake IntelAccelerator::gatherKeyRingData(IGHwCsType) CCS0 ForceWake
++// refcount underflow fix.
++//
++// In the pinned AppleIntelTGLGraphics donor, gatherKeyRingData (0x2DBAC) sets
++// %eax = 0 and %ebx = 4 (FW_DOMAIN_MEDIA_VDBOX0) before dispatching through the
++// 6-entry relative jump table at 0x2E448:
++//   [0] RCS0  -> 0x2DC09 (SafeForceWake(true, 1)  ... SafeForceWake(false, 1))
++//   [1] CCS0  -> 0x2E3D1 (BUG: jumps straight to shared tail without acquiring
++//                         SafeForceWake(true, 4) or setting a CSB base in %eax;
++//                         reads BAR+0x0..0x2C then calls SafeForceWake(false, 4),
++//                         underflowing domain-4 refcount 0 -> -1 and pinning GT
++//                         ForceWake ON -> 0% RC6 after any GPU reset!)
++//   [2] BCS0  -> 0x2DDF8 (balanced acquire/release)
++//   [3] VCS0  -> 0x2DFEA (balanced acquire/release)
++//   [4] VCS2  -> 0x2E438 (clean epilogue returning false, zero ForceWake calls)
++//   [5] VECS0 -> 0x2E1DC (balanced acquire/release)
++//
++// Redirect entry [1] (CCS0) from 0x2E3D1 (-0x77) to 0x2E438 (-0x10), matching
++// case 4 (VCS2) clean epilogue return.
++//
++// Pure standalone header (no kernel headers) for host CPU unit tests.
++#ifndef kern_tgl_hang_wake_fix_hpp
++#define kern_tgl_hang_wake_fix_hpp
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace TGLHangWakeFix {
++
++constexpr uint32_t GatherKeyRingDataOffset = 0x2DBACU;
++constexpr uint32_t CCS0BadCaseOffset = 0x2E3D1U;
++constexpr uint32_t EpilogueOffset = 0x2E438U;
++constexpr uint32_t JumpTableOffset = 0x2E448U;
++constexpr size_t JumpTableEntries = 6U;
++constexpr size_t JumpTableBytes = JumpTableEntries * 4U;
++
++constexpr uint8_t Prologue[16] {
++	0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
++	0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x89, 0xF3
++};
++
++constexpr uint8_t Epilogue[16] {
++	0x48, 0x83, 0xC4, 0x08, 0x5B, 0x41, 0x5C, 0x41,
++	0x5D, 0x41, 0x5E, 0x41, 0x5F, 0x5D, 0xC3, 0x90
++};
++
++constexpr uint8_t Find[JumpTableBytes] {
++	0xC1, 0xF7, 0xFF, 0xFF, // [0] RCS0  -> 0x2DC09
++	0x89, 0xFF, 0xFF, 0xFF, // [1] CCS0  -> 0x2E3D1 (unbalanced SafeForceWake(false, 4))
++	0xB0, 0xF9, 0xFF, 0xFF, // [2] BCS0  -> 0x2DDF8
++	0xA2, 0xFB, 0xFF, 0xFF, // [3] VCS0  -> 0x2DFEA
++	0xF0, 0xFF, 0xFF, 0xFF, // [4] VCS2  -> 0x2E438 (clean epilogue)
++	0x94, 0xFD, 0xFF, 0xFF  // [5] VECS0 -> 0x2E1DC
++};
++
++constexpr uint8_t Replace[JumpTableBytes] {
++	0xC1, 0xF7, 0xFF, 0xFF, // [0] RCS0  -> 0x2DC09
++	0xF0, 0xFF, 0xFF, 0xFF, // [1] CCS0  -> 0x2E438 (clean epilogue, no ForceWake underflow)
++	0xB0, 0xF9, 0xFF, 0xFF, // [2] BCS0  -> 0x2DDF8
++	0xA2, 0xFB, 0xFF, 0xFF, // [3] VCS0  -> 0x2DFEA
++	0xF0, 0xFF, 0xFF, 0xFF, // [4] VCS2  -> 0x2E438
++	0x94, 0xFD, 0xFF, 0xFF  // [5] VECS0 -> 0x2E1DC
++};
++
++inline uint32_t readLE32(const uint8_t *p) {
++	return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++
++inline int32_t readLE32S(const uint8_t *p) {
++	return static_cast<int32_t>(readLE32(p));
++}
++
++inline bool verifyJumpTableInvariants() {
++	for (size_t i = 0; i < JumpTableEntries; ++i) {
++		const int32_t oldRel = readLE32S(Find + i * 4U);
++		const int32_t newRel = readLE32S(Replace + i * 4U);
++		const uint32_t oldTarget = static_cast<uint32_t>(static_cast<int32_t>(JumpTableOffset) + oldRel);
++		const uint32_t newTarget = static_cast<uint32_t>(static_cast<int32_t>(JumpTableOffset) + newRel);
++		if (i == 1U) {
++			if (oldTarget != CCS0BadCaseOffset) return false;
++			if (newTarget != EpilogueOffset) return false;
++		} else {
++			if (oldRel != newRel) return false;
++			if (i == 4U && oldTarget != EpilogueOffset) return false;
++		}
++	}
++	return true;
++}
++
++inline bool matchesDonorBytes(const uint8_t *image, size_t size) {
++	if (!image || size < JumpTableOffset + JumpTableBytes) return false;
++	return !memcmp(image + GatherKeyRingDataOffset, Prologue, sizeof(Prologue)) &&
++		!memcmp(image + EpilogueOffset, Epilogue, sizeof(Epilogue)) &&
++		!memcmp(image + JumpTableOffset, Find, JumpTableBytes);
++}
++
++} // namespace TGLHangWakeFix
++
++#endif
+diff --git a/WhateverXe/kern_tgl_port_map.hpp b/WhateverXe/kern_tgl_port_map.hpp
+index e05624d..4ca4777 100644
+--- a/WhateverXe/kern_tgl_port_map.hpp
++++ b/WhateverXe/kern_tgl_port_map.hpp
+@@ -66,7 +66,7 @@ struct TGLDPAltSignal {
+  static bool program(uint32_t mask,uint32_t lanes,uint32_t rate,
+                      uint32_t swing,uint32_t emphasis,Access access) {
+   if(!mask || mask>15 || (lanes!=1 && lanes!=2 && lanes!=4) ||
+-     (rate!=6 && rate!=10 && rate!=20) || swing>3 || emphasis>3 || swing+emphasis>3)return false;
++     (rate!=6 && rate!=10 && rate!=20 && rate!=30) || swing>3 || emphasis>3 || swing+emphasis>3)return false;
+   unsigned count=0;for(unsigned bit=0;bit<4;++bit)count+=(mask>>bit)&1;
+   if(count<lanes)return false;
+   static const uint32_t table[10][3] {
+diff --git a/WhateverXe/kern_tglva_pitch_fix_policy.hpp b/WhateverXe/kern_tglva_pitch_fix_policy.hpp
+new file mode 100644
+index 0000000..7cfb71d
+--- /dev/null
++++ b/WhateverXe/kern_tglva_pitch_fix_policy.hpp
+@@ -0,0 +1,117 @@
++// Opt-in (-wex-tglva-pitch-fix) sideband SurfacePitch sanitizer for
++// IGAccelVideoContext::patch_codechal_command_buffer.
++//
++// Root cause in AppleIntelTGLGraphicsVADriver (MhwStateHeapG12::SetSurfaceState):
++// The MEDIA_SURFACE_STATE builder writes (dwPitch - 1) << 3 into DW2[20:3] before
++// checking osInterface->bUsesPatchList, and forgets to clear DW2[20:3] before
++// emitting a PatchList entry (patchOp=1 SurfacePitch, left-shift by 3). Because
++// AppleIntelTGLGraphics::IGAccelVideoContext::patch_codechal_command_buffer adds
++// ((real_pitch - 1) << 3) onto entry[2] (base_dw), every MBENC/HME MEDIA_SURFACE_STATE
++// receives ~2x pitch, corrupting motion estimation and mode decisions.
++// Clearing bits [20:3] (mask 0x001FFFF8, matching the driver's own 0xFFE00007 mask)
++// on matching left-shift-3 SurfacePitch entries restores exact pitch while leaving
++// already-zeroed MFX_SURFACE_STATE decode/PAK entries and fixed VA builds untouched.
++#ifndef kern_tglva_pitch_fix_policy_hpp
++#define kern_tglva_pitch_fix_policy_hpp
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace TGLVAPitchFixPolicy {
++
++constexpr const char *BootArg = "-wex-tglva-pitch-fix";
++constexpr const char *PatchSymbol =
++	"__ZN19IGAccelVideoContext29patch_codechal_command_bufferER24IOAccelCommandStreamInfoPj";
++
++// Verified offsets within IGAccelVideoContext::patch_codechal_command_buffer (Tahoe Graphics 0.4.6):
++//   +0x000: function prologue + movq %rdx, %r15 (token)
++//   +0x026: leaq 0x4(%rdx), %rbx; movq 0x628(%rdi), %rax; cmpq %rax, %rbx
++//   +0x058: leaq 0x18(%r15), %rcx; cmpq %rax, %rcx
++//   +0x2A5: movl -0x20(%r12), %ecx; addl %eax, %ecx
++//   +0x2F9: movl -0x14(%r12), %eax; addq $0x14, %r12
++constexpr size_t SidebandEndOffset = 0x628;
++constexpr size_t EntryDwords = 5;
++constexpr size_t EntryBytes = EntryDwords * sizeof(uint32_t); // 0x14
++constexpr size_t FirstEntryEndOffset = sizeof(uint32_t) + EntryBytes; // 0x18
++constexpr size_t MaxEntries = 4096;
++
++constexpr uint32_t PitchFieldMask = 0x001FFFF8U; // DW2[20:3] 18-bit SurfacePitch
++constexpr uint32_t PitchClearMask = ~PitchFieldMask; // 0xFFE00007U
++
++constexpr size_t OffsetSidebandEndCheck = 0x026;
++constexpr size_t OffsetFirstEntryCheck = 0x058;
++constexpr size_t OffsetBaseDwAdd = 0x2A5;
++constexpr size_t OffsetEntryStride = 0x2F9;
++
++constexpr uint8_t PrologueBytes[20] {
++	0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
++	0x41, 0x54, 0x53, 0x48, 0x83, 0xEC, 0x58, 0x49, 0x89, 0xD7,
++};
++constexpr uint8_t SidebandEndCheckBytes[14] {
++	0x48, 0x8D, 0x5A, 0x04, 0x48, 0x8B, 0x87, 0x28, 0x06, 0x00, 0x00, 0x48, 0x39, 0xC3,
++};
++constexpr uint8_t FirstEntryCheckBytes[7] {
++	0x49, 0x8D, 0x4F, 0x18, 0x48, 0x39, 0xC1,
++};
++constexpr uint8_t BaseDwAddBytes[7] {
++	0x41, 0x8B, 0x4C, 0x24, 0xE0, 0x01, 0xC1,
++};
++constexpr uint8_t EntryStrideBytes[9] {
++	0x41, 0x8B, 0x44, 0x24, 0xEC, 0x49, 0x83, 0xC4, 0x14,
++};
++constexpr size_t MinFunctionSpan = OffsetEntryStride + sizeof(EntryStrideBytes);
++
++inline bool matchesPatchFunction(const uint8_t *image, size_t imageSize, size_t symOffset) {
++	if (!image || symOffset > imageSize || (imageSize - symOffset) < MinFunctionSpan)
++		return false;
++	const uint8_t *fn = image + symOffset;
++	return memcmp(fn, PrologueBytes, sizeof(PrologueBytes)) == 0 &&
++	       memcmp(fn + OffsetSidebandEndCheck, SidebandEndCheckBytes, sizeof(SidebandEndCheckBytes)) == 0 &&
++	       memcmp(fn + OffsetFirstEntryCheck, FirstEntryCheckBytes, sizeof(FirstEntryCheckBytes)) == 0 &&
++	       memcmp(fn + OffsetBaseDwAdd, BaseDwAddBytes, sizeof(BaseDwAddBytes)) == 0 &&
++	       memcmp(fn + OffsetEntryStride, EntryStrideBytes, sizeof(EntryStrideBytes)) == 0;
++}
++
++// CodecHAL sideband patch entry header (entry[0]):
++//   bit  0     : valid (1 = active entry, 0 = list terminator)
++//   bits 3..1  : patchOp (1 = SurfacePitch: value = resource_pitch - 1)
++//   bits 29..25: shift count (3 for MEDIA_SURFACE_STATE.DW2 / MFX_SURFACE_STATE.DW3)
++//   bit  30    : shift direction (0 = left shift, 1 = right shift)
++inline bool isLeftShift3SurfacePitchEntry(uint32_t header) {
++	return (header & 1U) != 0U &&
++	       ((header >> 1U) & 0x7U) == 1U &&
++	       ((header >> 25U) & 0x1FU) == 3U &&
++	       ((header >> 30U) & 0x1U) == 0U;
++}
++
++inline uint32_t sanitizeSidebandPatchList(uint32_t *token, uintptr_t sidebandEnd) {
++	if (!token) return 0U;
++	const uintptr_t tokenAddr = reinterpret_cast<uintptr_t>(token);
++	if (sidebandEnd < tokenAddr || (sidebandEnd - tokenAddr) < FirstEntryEndOffset)
++		return 0U;
++
++	uint32_t *entry = token + 1;
++	uint32_t fixed = 0U;
++	for (size_t i = 0; i < MaxEntries; ++i) {
++		const uintptr_t entryAddr = reinterpret_cast<uintptr_t>(entry);
++		if (entryAddr > sidebandEnd || (sidebandEnd - entryAddr) < EntryBytes)
++			break;
++		const uint32_t header = entry[0];
++		if ((header & 1U) == 0U)
++			break;
++		if (isLeftShift3SurfacePitchEntry(header)) {
++			const uint32_t baseDw = entry[2];
++			if ((baseDw & PitchFieldMask) != 0U) {
++				entry[2] = baseDw & PitchClearMask;
++				++fixed;
++			}
++		}
++		entry += EntryDwords;
++	}
++	return fixed;
++}
++
++} // namespace TGLVAPitchFixPolicy
++
++#endif // kern_tglva_pitch_fix_policy_hpp
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 38ffe4b..ad10741 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -19,6 +19,8 @@
+ #include "kern_xelp_os.hpp"
+ #include "kern_xelp_call_target.hpp"
+ #include "kern_tgl_vdenc.hpp"
++#include "kern_tgl_hang_wake_fix.hpp"
++#include "kern_tglva_pitch_fix_policy.hpp"
+ #include "kern_xelp_native_placement.hpp"
+ #include <Headers/kern_disasm.hpp>
+ #include <Headers/kern_crypto.hpp>
+@@ -4794,6 +4796,23 @@ void XE::xelpLoadDisplayPool(IOService *provider) {
+     }
+ }
+ 
++static mach_vm_address_t g15OrgUniMem;
++static uint32_t g15UniMemBytes;
++static uint32_t g15UniMem(void *controller) {
++    return g15UniMemBytes ? g15UniMemBytes : reinterpret_cast<uint32_t(*)(void *)>(g15OrgUniMem)(controller);
++}
++__attribute__((noinline)) static void g15UniMemBoot(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++    uint32_t mb = 0;
++    if (!PE_parse_boot_argn("wexg15unimem", &mb, sizeof(mb)) || mb < 256) return;
++    if (mb > 4095) mb = 4095;
++    KernelPatcher::RouteRequest r("__ZN31AppleIntelFramebufferController20getUnifiedMemorySizeEv", g15UniMem, g15OrgUniMem);
++    const bool ok = patcher.routeMultiple(index, &r, 1, address, size);
++    patcher.clearError();
++    if (ok) g15UniMemBytes = mb << 20;
++    uint32_t pub = ok ? mb : 0;
++    IORegistryEntry::getRegistryRoot()->setProperty("G15UnifiedMem", &pub, sizeof(pub));
++}
++
+ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+     const char *symbol="__ZN31AppleIntelFramebufferController8pmNotifyEjjPyPj";
+     const uint8_t stub[] {0x55,0x48,0x89,0xE5,0x48,0xFF,0x05,0x99,0x1B,0x0C,0,0xB8,0xC7,0x02,0,0xE0,0x5D,0xC3};
+@@ -12195,6 +12214,84 @@ void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
+     return result;
+ }
+ 
++static mach_vm_address_t orgTGLVAPatchCodechal;
++static bool tglVAPitchFixReady;
++static uint64_t tglVAPitchFixHits;
++static bool tglVAPitchFixSerializeHits(void *, void *, OSSerialize *serializer) {
++    const uint64_t count = __atomic_load_n(&tglVAPitchFixHits, __ATOMIC_RELAXED);
++    auto *num = OSNumber::withNumber(count, 64);
++    if (!num) return false;
++    const bool ok = num->serialize(serializer);
++    num->release();
++    return ok;
++}
++static void wrapTGLVAPatchCodechal(void *context, void *stream, uint32_t *token) {
++    if (LIKELY(tglVAPitchFixReady && context && token)) {
++        uintptr_t sidebandEnd = 0;
++        memcpy(&sidebandEnd,
++            static_cast<const uint8_t *>(context) + TGLVAPitchFixPolicy::SidebandEndOffset,
++            sizeof(sidebandEnd));
++        const uint32_t fixed = TGLVAPitchFixPolicy::sanitizeSidebandPatchList(token, sidebandEnd);
++        if (fixed != 0U)
++            __atomic_fetch_add(&tglVAPitchFixHits, static_cast<uint64_t>(fixed), __ATOMIC_RELAXED);
++    }
++    FunctionCast(wrapTGLVAPatchCodechal, orgTGLVAPatchCodechal)(context, stream, token);
++}
++static __attribute__((noinline)) void installTGLVAPitchFix(
++        KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++    auto *root = IORegistryEntry::getRegistryRoot();
++    const bool requested = checkKernelArgument("-wex-tglva-pitch-fix");
++    if (root) root->setProperty("WEXTGLVAPitchFixRequested", requested);
++    bool ready = false;
++    if (requested) {
++        const auto sym = patcher.solveSymbol<mach_vm_address_t>(
++            index, TGLVAPitchFixPolicy::PatchSymbol, address, size);
++        patcher.clearError();
++        if (sym >= address &&
++            TGLVAPitchFixPolicy::matchesPatchFunction(
++                reinterpret_cast<const uint8_t *>(address), size, sym - address)) {
++            KernelPatcher::RouteRequest route {
++                TGLVAPitchFixPolicy::PatchSymbol, wrapTGLVAPatchCodechal, orgTGLVAPatchCodechal
++            };
++            ready = patcher.routeMultiple(index, &route, 1, address, size) &&
++                orgTGLVAPatchCodechal != 0;
++            patcher.clearError();
++        }
++    }
++    tglVAPitchFixReady = ready;
++    if (root) {
++        root->setProperty("WEXTGLVAPitchFixReady", ready);
++        if (ready) {
++            if (auto *ser = OSSerializer::forTarget(nullptr, tglVAPitchFixSerializeHits)) {
++                root->setProperty("WEXTGLVAPitchFixHits", ser);
++                ser->release();
++            }
++        }
++    }
++}
++
++__attribute__((noinline)) static bool installTGLHangWakeFixCore(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++    if (checkKernelArgument("-wex-tgl-no-hangwakefix")) return false;
++    if (!TGLHangWakeFix::verifyJumpTableInvariants() ||
++        size < TGLHangWakeFix::JumpTableOffset + TGLHangWakeFix::JumpTableBytes)
++        return false;
++    const auto fn = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN16IntelAccelerator17gatherKeyRingDataE10IGHwCsType", address, size);
++    patcher.clearError();
++    if (fn != address + TGLHangWakeFix::GatherKeyRingDataOffset ||
++        !TGLHangWakeFix::matchesDonorBytes(reinterpret_cast<const uint8_t *>(address), size))
++        return false;
++    auto *jt = reinterpret_cast<uint8_t *>(address + TGLHangWakeFix::JumpTableOffset);
++    patcher.routeBlock(reinterpret_cast<mach_vm_address_t>(jt),
++        const_cast<uint8_t *>(TGLHangWakeFix::Replace), TGLHangWakeFix::JumpTableBytes);
++    const bool ok = patcher.getError() == KernelPatcher::Error::NoError &&
++        !memcmp(jt, TGLHangWakeFix::Replace, TGLHangWakeFix::JumpTableBytes);
++    patcher.clearError();
++    return ok;
++}
++__attribute__((noinline)) static void installTGLHangWakeFix(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++    IORegistryEntry::getRegistryRoot()->setProperty("TGLHangWakeFixReady", installTGLHangWakeFixCore(patcher, index, address, size));
++}
++
+ static bool installTGLHeapDepthResolve(KernelPatcher &patcher, KernelPatcher::KextInfo *graphics, size_t index, mach_vm_address_t address, size_t size) {
+     // ResourceInfoEntry owns the selected texture's Hi-Z offset, including
+     // heap suballocations. Keep the native dirty tests, replay and resolver.
+@@ -12666,6 +12763,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
+             IORegistryEntry::getRegistryRoot()->setProperty("TGLHeapDepthResolveReady",heapDepthReady);
+             const bool pushWaitReady=installTGLSchedulerPush(patcher,index,address,size);
+             installTGLVDEnc(patcher,index,address,size);
++            installTGLVAPitchFix(patcher,index,address,size);
++            installTGLHangWakeFix(patcher,index,address,size);
+             // A deferred render must be submitted before the copy decoder reads
+             // its resource events. Native fill and buffer-copy tokens already
+             // replay here; texture-copy otherwise does so only for CCS/dirty
+@@ -13928,6 +14027,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
+     IORegistryEntry::getRegistryRoot()->setProperty("TGLHostRPSReady",ready);
+     patcher.clearError();
+    }
++   g15UniMemBoot(patcher,index,address,size);
+ 
+ 			tglConnectionImage = address;
+ 			tglConnectionImageSize = size;
+@@ -15846,6 +15946,19 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
+ 	if (!that->getProperty("IOGVAHEVCDecode") &&
+ 	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCDecodeCapabilities")))
+ 		that->setProperty("IOGVAHEVCDecode", "2");
++	if (checkKernelArgument("-wex-g15-vp9") && !that->getProperty("IOGVAXDecode"))
++		that->setProperty("IOGVAXDecode", "2");
++	const bool hevcEncRequested = checkKernelArgument("-wex-hevc-enc");
++	IORegistryEntry::getRegistryRoot()->setProperty("WEXHEVCEncRequested", hevcEncRequested);
++	bool hevcEncReady = false;
++	if (hevcEncRequested &&
++	    OSDynamicCast(OSDictionary, that->getProperty("IOGVAHEVCEncodeCapabilities"))) {
++		if (!that->getProperty("IOGVAHEVCEncode"))
++			that->setProperty("IOGVAHEVCEncode", "2");
++		that->setProperty("IOGVACodec", "Gen11");
++		hevcEncReady = true;
++	}
++	IORegistryEntry::getRegistryRoot()->setProperty("WEXHEVCEncReady", hevcEncReady);
+ 
+ 	if (!tglBlitScratchSize || (*tglBlitScratchSize!=0xD240 && *tglBlitScratchSize!=0xE000)) {
+ 		SYSLOG("igfx", "TGL blit scratch parameter mismatch");
+@@ -16520,6 +16633,55 @@ mach_vm_address_t xelpRegularForceWakeOriginal {};
+ // Memory-only receipts: calls, masked entry, returns, max native ns,
+ // >=100us, >=1ms, bypass, total native ns, >=10ms. No MMIO from readers.
+ static uint64_t xelpForceWakeIRQ[9] {};
++static bool tglMediaPGEnabled {false};
++static uint64_t tglMediaPGLastAttempt {0};
++// Receipt: [version=1, writes, fuse, vcs, mask, pgBefore, pgAfter, hystBefore, hystAfter, ack]
++static uint64_t tglMediaPGReceipt[10] {1};
++static void tglMediaPGOnNativeGTWake(void *owner, bool enable, unsigned domains, uint64_t flags) {
++ if (!tglMediaPGEnabled || !enable || !(domains & 4) || owner != tglHost.owner || !owner ||
++     !XELPForceWakeIRQ::required(flags, domains) || !__atomic_load_n(&tglHost.startupDone, __ATOMIC_ACQUIRE))
++  return;
++ uint64_t now; tglHostClock(&now);
++ auto prev = __atomic_load_n(&tglMediaPGLastAttempt, __ATOMIC_RELAXED);
++ if (now < prev || now - prev < 1000000000ULL ||
++     !__atomic_compare_exchange_n(&tglMediaPGLastAttempt, &prev, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++  return;
++ auto bar = tglHostBase(); if (!bar) return;
++ auto rd = [&](uint32_t r) { return *reinterpret_cast<volatile uint32_t *>(bar + r); };
++ auto wr = [&](uint32_t r, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(bar + r) = v; };
++ const auto refs = *reinterpret_cast<volatile int32_t *>(static_cast<uint8_t *>(owner) + 0x1298);
++ const auto ack = rd(0x130044);
++ if (refs <= 0 || ack == UINT32_MAX || !(ack & 2)) return;
++ const auto fuse = rd(0x9140), pg = rd(0xA210), hyst = rd(0xA0C4);
++ const uint32_t vcs = (~fuse) & 5U; // TGL physical VCS0 + VCS2
++ uint32_t mask = 6U; // MEDIA + MEDIA_SAMPLER
++ if (vcs & 1) mask |= 0x18U;
++ if (vcs & 4) mask |= 0x180U;
++ if (fuse == UINT32_MAX || fuse != rd(0x9140) || !vcs || pg == UINT32_MAX || hyst == UINT32_MAX) return;
++ const uint32_t want = pg | mask; // preserve render PG bit 0 and unrelated bits
++ const bool needWrite = (hyst == 0) || ((pg & mask) != mask);
++ uint32_t writes = static_cast<uint32_t>(__atomic_load_n(&tglMediaPGReceipt[1], __ATOMIC_RELAXED));
++ if (needWrite && writes < 64) {
++  if (!hyst) { wr(0xA0C4, 25); (void)rd(0xA0C4); }
++  if (want != pg) { wr(0xA210, want); (void)rd(0xA210); }
++  writes = static_cast<uint32_t>(__atomic_add_fetch(&tglMediaPGReceipt[1], 1ULL, __ATOMIC_RELAXED));
++ }
++ const auto after = rd(0xA210), ha = rd(0xA0C4);
++ __atomic_store_n(&tglMediaPGReceipt[2], fuse, __ATOMIC_RELAXED);
++ __atomic_store_n(&tglMediaPGReceipt[3], vcs, __ATOMIC_RELAXED);
++ __atomic_store_n(&tglMediaPGReceipt[4], mask, __ATOMIC_RELAXED);
++ __atomic_store_n(&tglMediaPGReceipt[5], pg, __ATOMIC_RELAXED);
++ __atomic_store_n(&tglMediaPGReceipt[6], after, __ATOMIC_RELAXED);
++ __atomic_store_n(&tglMediaPGReceipt[7], hyst, __ATOMIC_RELAXED);
++ __atomic_store_n(&tglMediaPGReceipt[8], ha, __ATOMIC_RELAXED);
++ __atomic_store_n(&tglMediaPGReceipt[9], ack, __ATOMIC_RELAXED);
++}
++static bool tglMediaPGSerialize(void *, void *, OSSerialize *serializer) {
++ uint64_t q[10];
++ for (unsigned i = 0; i < 10; ++i) q[i] = __atomic_load_n(tglMediaPGReceipt + i, __ATOMIC_RELAXED);
++ auto data = OSData::withBytes(q, sizeof(q)); if (!data) return false;
++ const bool ok = data->serialize(serializer); data->release(); return ok;
++}
+ void xelpRegularForceWakeProtected(void *owner,bool enable,unsigned domains) {
+  uint64_t flags=0;
+  if(owner)memcpy(&flags,static_cast<uint8_t *>(owner)+0x1190,sizeof(flags));
+@@ -16544,6 +16706,7 @@ void xelpRegularForceWakeProtected(void *owner,bool enable,unsigned domains) {
+   __atomic_fetch_add(&xelpForceWakeIRQ[8],ns>=10000000,__ATOMIC_RELAXED);
+  });
+  if(!prior)__atomic_fetch_add(&xelpForceWakeIRQ[1],1ULL,__ATOMIC_RELAXED);
++ tglMediaPGOnNativeGTWake(owner,enable,domains,flags);
+ }
+ bool xelpForceWakeIRQSerialize(void *,void *,OSSerialize *serializer) {
+  uint64_t q[10] {1};
+@@ -16933,6 +17096,13 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
+  if(ok)if(auto data=OSSerializer::forTarget(nullptr,xelpForceWakeIRQSerialize)) {
+   root->setProperty("WhateverXeForceWakeIRQ",data);data->release();
+  }
++ if(ok && checkKernelArgument("-disablegfxfirmware") && checkKernelArgument("-wex-tgl-media-pg")) {
++  tglMediaPGEnabled=true;
++  if(auto pg=OSSerializer::forTarget(nullptr,tglMediaPGSerialize)) {
++   root->setProperty("TGLMediaPG",pg);pg->release();
++  }
++ }
++ root->setProperty("TGLMediaPGEnabled",tglMediaPGEnabled);
+ 
+  // Route ALL CSB consumers first. Any partially installed hook will use its
+  // native fallback until tglCSB12Enabled is published at commit. Hardware
+@@ -22356,7 +22526,7 @@ uint32_t XE::wrapTGLSignalLevels(void *port, uint32_t swing, uint32_t emphasis,
+ 	const bool target = callbackXE->tglDekelReady && !overrideConfig && config &&
+ 		callbackXE->tglLegacyTCEligible(config[0]) && config[3] == 1 &&
+ 		*reinterpret_cast<uint32_t *>(bytes + 0x550) == 4 &&
+-		(rate == 6 || rate == 10 || rate == 20) &&
++		(rate == 6 || rate == 10 || rate == 20 || rate == 30) &&
+ 		swing <= 3 && emphasis <= 3 && swing + emphasis <= 3;
+ 	if (!target)
+ 		return FunctionCast(wrapTGLSignalLevels, callbackXE->orgTGLSignalLevels)(port, swing, emphasis, overrideConfig);
+@@ -22563,7 +22733,7 @@ void XE::wrapTGLPortWriteReg(void *port, uint32_t reg, uint32_t value) {
+ 			*reinterpret_cast<uint32_t *>(bytes + 0x590) == reg) {
+ 			const auto rate = *reinterpret_cast<uint32_t *>(bytes + 0x128);
+ 			// Guard to the three sink-supported 8b/10b rates observed on MI646.
+-			if (rate == 6 || rate == 10 || rate == 20) {
++			if (rate == 6 || rate == 10 || rate == 20 || rate == 30) {
+ 				const uint32_t symbols = (rate * 27 + 9) / 10;
+ 				static uint32_t count {};
+ 				record[0] = __sync_add_and_fetch(&count, 1);
+diff --git a/WhateverXe/kern_xe_data_policy.hpp b/WhateverXe/kern_xe_data_policy.hpp
+index 1d8ac9f..ceb4434 100644
+--- a/WhateverXe/kern_xe_data_policy.hpp
++++ b/WhateverXe/kern_xe_data_policy.hpp
+@@ -40,14 +40,21 @@ inline Client clientForFile(const char *path, bool executable) {
+     constexpr const char va[] = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
+     if (!strncmp(path, va, sizeof(va)-1)) {
+         path += sizeof(va)-1;
+-        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "P") ?
++        return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") || !strcmp(path, "P") ||
++            !strcmp(path, "V9") ?
+             Client::WebKitGPU : Client::None;
+     }
++    constexpr const char iclva[] = "/Library/GPUBundles/AppleIntelICLGraphicsVADriver.bundle/Contents/MacOS/";
++    if (!strncmp(path, iclva, sizeof(iclva)-1)) {
++        path += sizeof(iclva)-1;
++        return !strcmp(path, "AppleIntelICLGraphicsVADriver") ? Client::WebKitGPU : Client::None;
++    }
+     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
+     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
+     path += sizeof(metal)-1;
+     return !strcmp(path, "AppleIntelTGLGraphicsMTLDriver") || !strcmp(path, "descriptor.dylib") ||
+-        !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") ? Client::WebKitGPU : Client::None;
++        !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") || !strcmp(path, "CS") ?
++        Client::WebKitGPU : Client::None;
+ }
+ inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
+ inline bool executeOnly(int prot, int flags) {
+diff --git a/tests/xe_data_policy.cpp b/tests/xe_data_policy.cpp
+index c836630..392438c 100644
+--- a/tests/xe_data_policy.cpp
++++ b/tests/xe_data_policy.cpp
+@@ -31,7 +31,7 @@ int main() {
+     const char *web = "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
+     const char *metal = "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService";
+     const std::string va = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
+-    for (auto name : {"AppleIntelTGLGraphicsVADriver", "TGLVA", "P"}) {
++    for (auto name : {"AppleIntelTGLGraphicsVADriver", "TGLVA", "P", "V9"}) {
+         assert(clientForFile((va+name).c_str(), true) == Client::WebKitGPU);
+         assert(clientForFile(("/System/Volumes/Data"+va+name).c_str(), true) == Client::WebKitGPU);
+         assert(clientForFile((va+name).c_str(), false) == Client::None);
+@@ -56,7 +56,7 @@ int main() {
+         assert(!service((std::string(root)+web).c_str(), Client::WebKitGPU));
+     assert(!service(nullptr, Client::WebKitGPU));
+     const std::string mtl = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
+-    for (auto name : {"AppleIntelTGLGraphicsMTLDriver", "descriptor.dylib", "impostor.dylib", "libigdmd.dylib"}) {
++    for (auto name : {"AppleIntelTGLGraphicsMTLDriver", "descriptor.dylib", "impostor.dylib", "libigdmd.dylib", "CS"}) {
+         assert(clientForFile((mtl+name).c_str(), true) == Client::WebKitGPU);
+         assert(clientForFile(("/System/Volumes/Data"+mtl+name).c_str(), true) == Client::WebKitGPU);
+         assert(clientForFile((mtl+name).c_str(), false) == Client::None);

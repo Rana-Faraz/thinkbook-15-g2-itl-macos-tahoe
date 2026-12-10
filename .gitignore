@@ -1,0 +1,6 @@
+.DS_Store
+*.key.pem
+*.csr.pem
+*.srl
+thinkbook-ca/
+audio/build/
