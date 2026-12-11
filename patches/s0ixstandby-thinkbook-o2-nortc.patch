@@ -46,7 +46,7 @@ index a35ad06..64d5297 100644
  	}
  }
 diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
-index e541991..780ab18 100644
+index e541991..c950907 100644
 --- a/S0ixStandby/S0ixStandby.cpp
 +++ b/S0ixStandby/S0ixStandby.cpp
 @@ -357,6 +357,7 @@ bool S0ixStandby::start(IOService *provider)
@@ -57,17 +57,28 @@ index e541991..780ab18 100644
  	dsmEnabled = !bootArg("-s0ixnodsm");
  	// GPU reset at Deep Idle wake: on by default (Gen11/Gen12 iGPU only,
  	// decided in setupGPU); -s0ixnogpureset turns it off. -s0ixgpuprobe adds
-@@ -387,7 +388,9 @@ bool S0ixStandby::start(IOService *provider)
+@@ -387,7 +388,12 @@ bool S0ixStandby::start(IOService *provider)
  	// (HDA power gating for S0i3.0, brandonedley #7); needs -s0ixhdapm.
  	{ uint32_t v = 0; if (PE_parse_boot_argn("s0ixhdapg", &v, sizeof(v))) { hdaPgValue = v; hdaPgSet = true; } }
  	refclkWA = bootArg("-s0ixrefclk");
 +	meiPM = bootArg("-s0ixmeipm");
++	tpmIdle = bootArg("-s0ixtpmidle");
++	sramPM = bootArg("-s0ixsramd3");
++	smbusPM = bootArg("-s0ixsmbus");
  	acNoRtc = bootArg("-s0ixacnortc");
 +	allNoRtc = bootArg("-s0ixnortc");
  	ecWake = bootArg("-s0ixecwake");
  	uint32_t fn = 0;
  	if (PE_parse_boot_argn("s0ixfn", &fn, sizeof(fn)))
-@@ -482,19 +485,21 @@ bool S0ixStandby::start(IOService *provider)
+@@ -420,6 +426,7 @@ bool S0ixStandby::start(IOService *provider)
+ 
+ 	bool meter = setupMeter();
+ 	setupHpetFix();
++	setupTpmPM();
+ 	if (!meter)
+ 		LOG("no usable LPIT SLP_S0 counter; residency will not be reported");
+ 	if (pmcDump && counterPage) {
+@@ -482,19 +489,22 @@ bool S0ixStandby::start(IOService *provider)
  		setProperty("Wi-Fi driver", "pending (checked 30 s after boot)");
  	}
  
@@ -89,20 +100,25 @@ index e541991..780ab18 100644
  	setupWakeInfo();
 +	probeL0ix();
 +	if (!meiPM) setProperty("MEI PCI PM", "off (boot-arg -s0ixmeipm)");
++	if (!sramPM) setProperty("SRAM PCI PM", "off (boot-arg -s0ixsramd3)");
  
  	if (workLoop) {
  		battTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::battTimerFired);
-@@ -594,6 +599,9 @@ void S0ixStandby::free()
+@@ -594,6 +604,13 @@ void S0ixStandby::free()
  	OSSafeReleaseNULL(wifiDev);
  	OSSafeReleaseNULL(hdaDev);
  	OSSafeReleaseNULL(solDev);
 +	meiReg = nullptr;
 +	OSSafeReleaseNULL(meiMap);
 +	OSSafeReleaseNULL(meiDev);
++	tpmReg = nullptr;
++	OSSafeReleaseNULL(tpmMap);
++	OSSafeReleaseNULL(sramDev);
++	OSSafeReleaseNULL(smbusDev);
  	ishReg = nullptr;
  	OSSafeReleaseNULL(ishMap);
  	OSSafeReleaseNULL(ishDev);
-@@ -1039,6 +1047,64 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
+@@ -1039,6 +1056,64 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
  	LOG("RTS522A: %s", msg);
  }
  
@@ -167,7 +183,7 @@ index e541991..780ab18 100644
  void S0ixStandby::scanUnbound()
  {
  	if (!d3Unbound || !d3Lock) return;
-@@ -1087,6 +1153,8 @@ void S0ixStandby::scanUnbound()
+@@ -1087,6 +1162,8 @@ void S0ixStandby::scanUnbound()
  
  	if (rtsxPM)
  		for (uint32_t i = 0; i < n; i++) rtsxPowerDown(found[i]);
@@ -176,7 +192,7 @@ index e541991..780ab18 100644
  
  	IOLockLock(d3Lock);
  	for (uint32_t i = 0; i < d3Count; i++) OSSafeReleaseNULL(d3Dev[i]);
-@@ -1815,6 +1883,234 @@ void S0ixStandby::solWake()
+@@ -1815,6 +1892,546 @@ void S0ixStandby::solWake()
  	solPmWake = solDev->configRead16(solPmCap + 4);
  }
  
@@ -267,17 +283,22 @@ index e541991..780ab18 100644
 +		uint16_t pm = meiDev->configRead16(meiPmCap + 4);
 +		uint16_t cmd = meiDev->configRead16(kIOPCIConfigCommand);
 +		uint32_t hfsts1 = meiDev->configRead32(0x40);
++		uint32_t hfsts2 = meiDev->configRead32(0x48);
++		uint32_t hfsts3 = meiDev->configRead32(0x60);
++		uint32_t hfsts4 = meiDev->configRead32(0x64);
++		uint32_t hfsts5 = meiDev->configRead32(0x68);
++		uint32_t hfsts6 = meiDev->configRead32(0x6C);
 +		uint32_t hcsr = 0xFFFFFFFFu, mecsr = 0xFFFFFFFFu, d0i3 = 0xFFFFFFFFu;
 +		if (meiReg && (pm & 3) == 0 && (cmd & kIOPCICommandMemorySpace)) {
 +			hcsr = meiReg[0x04 / 4];
 +			mecsr = meiReg[0x0C / 4];
 +			d0i3 = meiReg[0x800 / 4];
 +		}
-+		char buf[220];
++		char buf[340];
 +		snprintf(buf, sizeof(buf),
-+		         "00:16.0 8086:%04x: armed (-s0ixmeipm, D%u, No_Soft_Reset %s, BAR0 %s, HFSTS1 0x%08x, H_CSR 0x%08x, ME_CSR 0x%08x, D0I3C 0x%08x)",
++		         "00:16.0 8086:%04x: armed (-s0ixmeipm, D%u, No_Soft_Reset %s, BAR0 %s, HFS %08x/%08x/%08x/%08x/%08x/%08x, H_CSR 0x%08x, ME_CSR 0x%08x, D0I3C 0x%08x)",
 +		         meiDid, pm & 3, (pm & 8) ? "yes" : "no", meiReg ? "ok" : "none",
-+		         hfsts1, hcsr, mecsr, d0i3);
++		         hfsts1, hfsts2, hfsts3, hfsts4, hfsts5, hfsts6, hcsr, mecsr, d0i3);
 +		setProperty("MEI PCI PM", buf);
 +		LOG("MEI %s", buf);
 +	} else {
@@ -300,11 +321,13 @@ index e541991..780ab18 100644
 +	if (meiPmBefore == 0xFFFF) return;
 +	meiCmdBefore = meiDev->configRead16(kIOPCIConfigCommand);
 +	meiHfsts1 = meiDev->configRead32(0x40);
++	meiHfsts2 = meiDev->configRead32(0x48);
 +	if ((meiPmBefore & 3) == 0) {
 +		for (uint32_t i = 0; i < 16; i++) meiCfg[i] = meiDev->configRead32((UInt8)(i * 4));
-+		// Linux mei_me_pci_suspend -> mei_me_hw_reset(false) -> mei_me_hw_reset_release -> mei_me_d0i3_enter:
-+		// AppleIntelMEIDriver::gatedSetPowerState(0) leaves H_RST (bit 4) set when writing D0I3C=4,
-+		// preventing CSME from entering D0i3/PG. Release H_RST first, then set H_D0I3C_I3 (polled).
++		// Linux mei_me_hw_reset(false) -> mei_me_hw_reset_release() -> mei_me_d0i3_enter():
++		// AppleIntelMEIDriver::gatedSetPowerState(0) leaves H_RST (0x10) and H_IS (0x02) set
++		// alongside D0I3C_I3 (0x04). H_IS (0x02) and H_D0I3C_IS (0x40) are RW1C, so we must
++		// write 1 to 0x42 to clear them (without setting H_IG on the final W1C pass).
 +		if (meiReg) {
 +			bool mseAdded = false;
 +			if (!(meiCmdBefore & kIOPCICommandMemorySpace)) {
@@ -316,7 +339,7 @@ index e541991..780ab18 100644
 +			meiMeCsrBefore = meiReg[0x0C / 4];
 +			meiD0i3Before = meiReg[0x800 / 4];
 +			if (meiCsrBefore != 0xFFFFFFFFu && meiD0i3Before != 0xFFFFFFFFu && (meiHfsts1 & 0x80000000u)) {
-+				bool needFix = ((meiCsrBefore & 0x18u) != 0) || ((meiD0i3Before & 0x04u) == 0);
++				bool needFix = ((meiCsrBefore & 0x5Au) != 0) || ((meiD0i3Before & 0x04u) == 0);
 +				if (needFix) {
 +					if (meiD0i3Before & 0x04u) {
 +						(void)meiPollCip(meiReg, 20000);
@@ -325,19 +348,30 @@ index e541991..780ab18 100644
 +						(void)meiPollCip(meiReg, 20000);
 +					}
 +					uint32_t h = meiReg[0x04 / 4];
-+					if (h & 0x08u) { // H_RDY still set: issue host reset (H_RST|H_IG|IS_W1C, IE=0)
-+						h = (h & ~0x21u) | 0x10u | 0x04u | 0x42u;
-+						meiReg[0x04 / 4] = h;
++					if (h & 0x10u) {
++						// Linux hw-me.c: if H_RST is already lit, clear it first so a fresh H_RST is not ignored.
++						meiReg[0x04 / 4] = (h & ~(0x10u | 0x08u | 0x25u)) | 0x42u;
++						(void)meiReg[0x04 / 4];
++						IODelay(100);
++						h = meiReg[0x04 / 4];
++					}
++					if ((meiCsrBefore & 0x18u) != 0) {
++						// Assert clean host reset: H_RST | H_IG | H_CSR_IS_MASK (W1C), clear H_RDY & IE
++						meiReg[0x04 / 4] = (h & ~(0x08u | 0x21u)) | 0x10u | 0x04u | 0x42u;
++						(void)meiReg[0x04 / 4];
++						IODelay(200);
++						// Release host reset: clear H_RST & H_RDY & IE, pulse H_IG, W1C status
++						h = meiReg[0x04 / 4];
++						meiReg[0x04 / 4] = (h & ~(0x10u | 0x08u | 0x21u)) | 0x04u | 0x42u;
 +						(void)meiReg[0x04 / 4];
 +						IODelay(200);
 +					}
-+					// mei_me_hw_reset_release: clear H_RST (0x10), keep H_RDY=0, IE=0, pulse H_IG (0x04)
++					// Clear any pending H_IS / H_D0I3C_IS (RW1C) without pulsing H_IG
 +					h = meiReg[0x04 / 4];
-+					if (h & 0x10u) {
-+						h = (h & ~(0x10u | 0x42u | 0x21u)) | 0x04u;
-+						meiReg[0x04 / 4] = h;
++					if (h & 0x42u) {
++						meiReg[0x04 / 4] = (h & ~(0x10u | 0x08u | 0x25u)) | 0x42u;
 +						(void)meiReg[0x04 / 4];
-+						IODelay(200);
++						IODelay(50);
 +					}
 +					// mei_me_d0i3_enter: set H_D0I3C_I3 (0x04), clear H_D0I3C_IR (0x02) (no host IRQ)
 +					(void)meiPollCip(meiReg, 20000);
@@ -346,6 +380,12 @@ index e541991..780ab18 100644
 +					meiReg[0x800 / 4] = d;
 +					(void)meiReg[0x800 / 4];
 +					(void)meiPollCip(meiReg, 50000);
++					// Final RW1C clear if D0i3 transition raised H_IS / H_D0I3C_IS (no H_IG)
++					h = meiReg[0x04 / 4];
++					if (h & 0x42u) {
++						meiReg[0x04 / 4] = (h & ~(0x10u | 0x08u | 0x25u)) | 0x42u;
++						(void)meiReg[0x04 / 4];
++					}
 +					meiD0i3Done = true;
 +				}
 +			}
@@ -408,10 +448,298 @@ index e541991..780ab18 100644
 +	meiPmWake = meiDev->configRead16(meiPmCap + 4);
 +}
 +
++// ---------------------------------------------------------------------------
++// Intel PTT / TPM 2.0 CRB idle & locality relinquish (-s0ixtpmidle)
++// ---------------------------------------------------------------------------
++
++void S0ixStandby::setupTpmPM()
++{
++	if (tpmReg) return;
++	tpm2Found = false;
++	tpmCtrlAddr = 0xFED40040ULL;
++	tpmStartMethod = 0;
++	if (IOACPIPlatformExpert *acpi = OSDynamicCast(IOACPIPlatformExpert, getPlatform())) {
++		if (const OSData *t = ACPITableAccess::get(acpi, "TPM2", 0)) {
++			if (t->getLength() >= 52) {
++				const uint8_t *b = static_cast<const uint8_t *>(t->getBytesNoCopy());
++				tpmCtrlAddr = OSReadLittleInt64(b, 40);
++				tpmStartMethod = OSReadLittleInt32(b, 48);
++				tpm2Found = true;
++			}
++		}
++	}
++	if (!tpm2Found && !tpmIdle) {
++		setProperty("TPM CRB PM", "no ACPI TPM2 table (use -s0ixtpmidle to force probe)");
++		return;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(0xFED40000ULL, 0x1000, kIODirectionInOut);
++	if (!md) return;
++	IOMemoryMap *map = md->map(kIOMapInhibitCache);
++	md->release();
++	if (!map || !map->getVirtualAddress()) {
++		OSSafeReleaseNULL(map);
++		setProperty("TPM CRB PM", "failed to map 0xFED40000");
++		return;
++	}
++	tpmMap = map;
++	tpmReg = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++	if (tpmCtrlAddr >= 0xFED40000ULL && tpmCtrlAddr <= 0xFED40FD0ULL && (tpmCtrlAddr & 3ULL) == 0)
++		tpmCtrlOff = (uint32_t)((tpmCtrlAddr - 0xFED40000ULL) / 4ULL);
++	else
++		tpmCtrlOff = 0;
++
++	tpmIntfId = tpmReg[0x30 / 4];
++	tpmLocSts = tpmReg[0x0C / 4];
++	uint32_t loc = tpmReg[0x00 / 4];
++	tpmValid = (tpmIntfId != 0xFFFFFFFFu && (tpmIntfId & 0xFu) == 1u &&
++	            loc != 0xFFFFFFFFu && (loc & 0x80u) != 0);
++	if (tpmValid) {
++		tpmGoIdle(false);
++	} else {
++		tpmLocBefore = tpmLocAfter = loc;
++		tpmStsBefore = tpmStsAfter = tpmCtrlOff ? tpmReg[tpmCtrlOff + 1] : 0xFFFFFFFFu;
++		tpmAction = "not-crb";
++	}
++	char buf[260];
++	snprintf(buf, sizeof(buf),
++	         "%s (TPM2 %s sm=%u ctrl=0x%llx, INTF_ID 0x%08x, LOC_STS 0x%08x, LOC_STATE 0x%08x->0x%08x, CTRL_STS 0x%08x->0x%08x, action=%s)",
++	         tpmIdle ? "on (-s0ixtpmidle)" : "probe only",
++	         tpm2Found ? "yes" : "no", tpmStartMethod, (unsigned long long)tpmCtrlAddr,
++	         tpmIntfId, tpmLocSts, tpmLocBefore, tpmLocAfter, tpmStsBefore, tpmStsAfter, tpmAction);
++	setProperty("TPM CRB PM", buf);
++	LOG("TPM CRB %s", buf);
++}
++
++void S0ixStandby::tpmGoIdle(bool atSleep)
++{
++	if (!tpmReg || !tpmValid) return;
++	tpmLocBefore = tpmReg[0x00 / 4];
++	tpmStsBefore = tpmCtrlOff ? tpmReg[tpmCtrlOff + 1] : 0xFFFFFFFFu;
++	tpmAction = "read-only";
++	if (tpmIdle) {
++		bool canIdle = (tpmCtrlOff != 0) && (!tpm2Found || (tpmStartMethod != 2u && tpmStartMethod != 8u));
++		bool locAssigned = (tpmLocBefore & 0x02u) != 0;
++		bool isIdle = (tpmStsBefore == 0xFFFFFFFFu) || ((tpmStsBefore & 0x02u) != 0);
++		if (locAssigned) {
++			if (canIdle && !isIdle) {
++				tpmReg[tpmCtrlOff] = 0x02u; // CRB_CTRL_REQ_GO_IDLE
++				(void)tpmReg[tpmCtrlOff];
++				for (uint32_t i = 0; i < 500; i++) {
++					if ((tpmReg[tpmCtrlOff] & 0x02u) == 0) break;
++					IODelay(100);
++				}
++			}
++			tpmReg[0x08 / 4] = 0x02u; // CRB_LOC_CTRL_RELINQUISH
++			(void)tpmReg[0x08 / 4];
++			for (uint32_t i = 0; i < 500; i++) {
++				if ((tpmReg[0x00 / 4] & 0x82u) == 0x80u) break;
++				IODelay(100);
++			}
++			tpmAction = (canIdle && !isIdle) ? "idle+relinquish" : "relinquish";
++		} else if (canIdle && !isIdle) {
++			// Locality not assigned, yet TPM_IDLE=0: briefly take locality 0, send GO_IDLE, relinquish.
++			tpmReg[0x08 / 4] = 0x01u; // CRB_LOC_CTRL_REQUEST_ACCESS
++			(void)tpmReg[0x08 / 4];
++			for (uint32_t i = 0; i < 500; i++) {
++				if ((tpmReg[0x00 / 4] & 0x82u) == 0x82u) break;
++				IODelay(100);
++			}
++			if (tpmReg[0x00 / 4] & 0x02u) {
++				tpmReg[tpmCtrlOff] = 0x02u; // CRB_CTRL_REQ_GO_IDLE
++				(void)tpmReg[tpmCtrlOff];
++				for (uint32_t i = 0; i < 500; i++) {
++					if ((tpmReg[tpmCtrlOff] & 0x02u) == 0) break;
++					IODelay(100);
++				}
++			}
++			tpmReg[0x08 / 4] = 0x02u; // CRB_LOC_CTRL_RELINQUISH
++			(void)tpmReg[0x08 / 4];
++			for (uint32_t i = 0; i < 500; i++) {
++				if ((tpmReg[0x00 / 4] & 0x82u) == 0x80u) break;
++				IODelay(100);
++			}
++			tpmAction = "req+idle+relinquish";
++		} else {
++			tpmAction = "already-idle";
++		}
++	}
++	tpmLocAfter = tpmReg[0x00 / 4];
++	tpmStsAfter = tpmCtrlOff ? tpmReg[tpmCtrlOff + 1] : 0xFFFFFFFFu;
++	if (atSleep) tpmSleepValid = true;
++}
++
++// ---------------------------------------------------------------------------
++// Intel PCH Shared SRAM (00:14.2) D3hot across Deep Idle (-s0ixsramd3)
++// ---------------------------------------------------------------------------
++
++void S0ixStandby::setupSramPM()
++{
++	if (!sramPM || sramDev) return;
++	OSDictionary *match = serviceMatching("IOPCIDevice");
++	OSIterator *it = match ? getMatchingServices(match) : nullptr;
++	OSSafeReleaseNULL(match);
++	if (!it) return;
++	while (OSObject *o = it->getNextObject()) {
++		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
++		if (!dev || dev->getBusNumber() != 0 || dev->getDeviceNumber() != 0x14 || dev->getFunctionNumber() != 2)
++			continue;
++		if (dev->getClient()) continue;
++		uint32_t id = dev->configRead32(kIOPCIConfigVendorID);
++		if ((id & 0xFFFFu) != 0x8086u) continue;
++		UInt8 pm = 0;
++		if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pm) || !pm) continue;
++		dev->retain();
++		sramDev = dev;
++		sramPmCap = pm;
++		sramDid = (uint16_t)(id >> 16);
++		break;
++	}
++	it->release();
++	if (sramDev) {
++		uint16_t pm = sramDev->configRead16(sramPmCap + 4);
++		char buf[128];
++		snprintf(buf, sizeof(buf), "00:14.2 8086:%04x: armed (-s0ixsramd3, D%u, No_Soft_Reset %s)",
++		         sramDid, pm & 3, (pm & 8) ? "yes" : "no");
++		setProperty("SRAM PCI PM", buf);
++		LOG("SRAM %s", buf);
++	} else {
++		setProperty("SRAM PCI PM", "no unbound Intel SRAM at 00:14.2 found");
++	}
++}
++
++void S0ixStandby::sramSleep()
++{
++	sramTouched = false;
++	sramSleepValid = false;
++	sramRestored = false;
++	sramBmeCleared = false;
++	if (!sramPM || !sramDev || !sramPmCap) return;
++	sramPmBefore = sramDev->configRead16(sramPmCap + 4);
++	if (sramPmBefore == 0xFFFF) return;
++	sramCmdBefore = sramDev->configRead16(kIOPCIConfigCommand);
++	if ((sramPmBefore & 3) == 0) {
++		for (uint32_t i = 0; i < 16; i++) sramCfg[i] = sramDev->configRead32((UInt8)(i * 4));
++		if (sramCmdBefore & kIOPCICommandBusMaster) {
++			sramDev->configWrite16(kIOPCIConfigCommand, (uint16_t)(sramCmdBefore & ~kIOPCICommandBusMaster));
++			sramBmeCleared = true;
++		}
++		sramDev->configWrite16(sramPmCap + 4, (uint16_t)((sramPmBefore & ~0x8003u) | 3u));
++		sramTouched = true;
++	}
++	sramPmHalt = sramDev->configRead16(sramPmCap + 4);
++	sramSleepValid = true;
++}
++
++void S0ixStandby::sramWake()
++{
++	if (!sramDev || !sramPmCap) return;
++	if (sramTouched) {
++		sramDev->configWrite16(sramPmCap + 4, (uint16_t)(sramDev->configRead16(sramPmCap + 4) & ~0x8003u));
++		IODelay(10000);
++		bool reset = false;
++		for (uint32_t i = 4; i <= 9; i++)
++			if (sramDev->configRead32((UInt8)(i * 4)) != sramCfg[i]) reset = true;
++		if (reset) {
++			for (uint32_t i = 4; i <= 9; i++) sramDev->configWrite32((UInt8)(i * 4), sramCfg[i]);
++			sramDev->configWrite32(0x3C, sramCfg[15]);
++			sramDev->configWrite16(0x04, (uint16_t)sramCfg[1]);
++			sramRestored = true;
++		} else if (sramBmeCleared) {
++			sramDev->configWrite16(kIOPCIConfigCommand, sramCmdBefore);
++		}
++		sramTouched = false;
++	}
++	sramPmWake = sramDev->configRead16(sramPmCap + 4);
++}
++
++// ---------------------------------------------------------------------------
++// Intel PCH SMBus (00:1f.4) probe + RW1C status clear (-s0ixsmbus)
++// ---------------------------------------------------------------------------
++
++void S0ixStandby::setupSmbusPM()
++{
++	if (smbusSearched) return;
++	smbusSearched = true;
++	OSDictionary *match = serviceMatching("IOPCIDevice");
++	OSIterator *it = match ? getMatchingServices(match) : nullptr;
++	OSSafeReleaseNULL(match);
++	if (!it) return;
++	while (OSObject *o = it->getNextObject()) {
++		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
++		if (!dev || dev->getBusNumber() != 0 || dev->getDeviceNumber() != 0x1F || dev->getFunctionNumber() != 4)
++			continue;
++		uint32_t id = dev->configRead32(kIOPCIConfigVendorID);
++		uint32_t cls = dev->configRead32(kIOPCIConfigRevisionID) >> 8;
++		if ((id & 0xFFFFu) != 0x8086u || (cls >> 8) != 0x0C05u) continue;
++		dev->retain();
++		smbusDev = dev;
++		smbusDid = (uint16_t)(id >> 16);
++		break;
++	}
++	it->release();
++	if (!smbusDev) {
++		setProperty("SMBus PM", "no Intel SMBus at 00:1f.4 found");
++		return;
++	}
++	smbusCmd = smbusDev->configRead16(kIOPCIConfigCommand);
++	uint32_t bar4 = smbusDev->configRead32(0x20);
++	smbusIoBase = ((bar4 & 1u) && (bar4 & 0xFFE0u) >= 0x100u && (bar4 & 0xFFE0u) < 0xFFE0u)
++	              ? (uint16_t)(bar4 & 0xFFE0u) : 0u;
++	smbusHostc = smbusDev->configRead8(0x40);
++	smbusTcoBase = smbusDev->configRead32(0x50);
++	smbusTcoCtl = smbusDev->configRead32(0x54);
++	uint8_t hst = 0xFF, cnt = 0xFF, aux = 0xFF, slv = 0xFF, slvCmd = 0xFF;
++	if (smbusIoBase && (smbusCmd & kIOPCICommandIOSpace)) {
++		hst = inb(smbusIoBase + 0x00);
++		if ((hst & 0x40u) == 0) outb(smbusIoBase + 0x00, 0x40); // release INUSE_STS semaphore acquired by read
++		cnt = inb(smbusIoBase + 0x02);
++		aux = inb(smbusIoBase + 0x0D);
++		slv = inb(smbusIoBase + 0x10);
++		slvCmd = inb(smbusIoBase + 0x11);
++	}
++	char buf[260];
++	snprintf(buf, sizeof(buf),
++	         "00:1f.4 8086:%04x: %s (CMD 0x%04x, IO 0x%04x, HOSTC 0x%02x, TCOBASE 0x%08x, TCOCTL 0x%08x, HSTSTS 0x%02x, HSTCNT 0x%02x, AUXCTL 0x%02x, SLVSTS 0x%02x, SLVCMD 0x%02x)",
++	         smbusDid, smbusPM ? "armed (-s0ixsmbus)" : "probe only",
++	         smbusCmd, smbusIoBase, smbusHostc, smbusTcoBase, smbusTcoCtl,
++	         hst, cnt, aux, slv, slvCmd);
++	setProperty("SMBus PM", buf);
++	LOG("SMBus %s", buf);
++}
++
++void S0ixStandby::smbusSleep()
++{
++	smbusSleepValid = false;
++	smbusCleared = false;
++	if (!smbusDev || !smbusIoBase) return;
++	uint16_t cmd = smbusDev->configRead16(kIOPCIConfigCommand);
++	if (cmd == 0xFFFF || !(cmd & kIOPCICommandIOSpace)) return;
++	smbusHstStsBefore = inb(smbusIoBase + 0x00);
++	smbusHstCnt = inb(smbusIoBase + 0x02);
++	smbusAuxCtl = inb(smbusIoBase + 0x0D);
++	smbusSlvStsBefore = inb(smbusIoBase + 0x10);
++	smbusSlvCmd = inb(smbusIoBase + 0x11);
++	if (smbusPM && (smbusHstStsBefore & 0x01u) == 0) {
++		outb(smbusIoBase + 0x00, 0xFE); // clear all RW1C host status bits incl. INUSE_STS
++		if (smbusSlvStsBefore & 0x01u)
++			outb(smbusIoBase + 0x10, 0x01); // clear HOST_NOTIFY_STS
++		smbusHstStsAfter = inb(smbusIoBase + 0x00);
++		outb(smbusIoBase + 0x00, 0x40); // release INUSE_STS re-acquired by readback
++		smbusSlvStsAfter = inb(smbusIoBase + 0x10);
++		smbusCleared = true;
++	} else {
++		if ((smbusHstStsBefore & 0x40u) == 0)
++			outb(smbusIoBase + 0x00, 0x40); // release INUSE_STS acquired by probe read
++		smbusHstStsAfter = smbusHstStsBefore;
++		smbusSlvStsAfter = smbusSlvStsBefore;
++	}
++	smbusSleepValid = true;
++}
++
  
  // ---------------------------------------------------------------------------
  // Sleep / wake
-@@ -2055,8 +2351,9 @@ bool S0ixStandby::setupRtcBlock()
+@@ -2055,8 +2672,9 @@ bool S0ixStandby::setupRtcBlock()
  		return false;
  	}
  	pm1EnPort = (uint16_t)port;
@@ -423,23 +751,28 @@ index e541991..780ab18 100644
  	setProperty("AC RTC wake block", buf);
  	LOG("AC RTC wake block %s", buf);
  	return true;
-@@ -2501,6 +2798,7 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -2501,6 +3119,9 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
  		if (self->hdaCgMask) self->setupHdaPM();
  		if (self->ishPM) self->setupIshPM();
  		if (self->solPM) self->setupSolPM();
 +		if (self->meiPM) self->setupMeiPM();
++		if (self->sramPM) self->setupSramPM();
++		self->setupSmbusPM();
  		if (self->lanPM) self->setupLanPM();
  		if (self->lpssPM) self->setupLpssPM();
  		if (self->pciDump || self->l12Enabled) self->setupPciDump();
-@@ -2535,6 +2833,7 @@ void S0ixStandby::onSleep()
+@@ -2535,6 +3156,10 @@ void S0ixStandby::onSleep()
  	if (lastSleepType == kSleepTypeDeepIdle) hdaSleep();
  	if (lastSleepType == kSleepTypeDeepIdle) ishSleep(); else ishSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
++	if (lastSleepType == kSleepTypeDeepIdle) tpmGoIdle(true); else tpmSleepValid = false;
 +	if (lastSleepType == kSleepTypeDeepIdle) meiSleep();
++	if (lastSleepType == kSleepTypeDeepIdle) sramSleep();
++	if (lastSleepType == kSleepTypeDeepIdle) smbusSleep(); else smbusSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
-@@ -2560,7 +2859,7 @@ void S0ixStandby::onSleep()
+@@ -2560,7 +3185,7 @@ void S0ixStandby::onSleep()
  	}
  	// Last step: nothing after us may touch PM1_EN before the halt.
  	rtcBlocked = false;
@@ -448,15 +781,16 @@ index e541991..780ab18 100644
  		// Two layers: the RTC's own alarm interrupt enable (CMOS register B
  		// AIE), so no alarm event is raised at all, and the ACPI fixed event
  		// enable RTC_EN, cleared again at the quiesce action in case the
-@@ -2612,6 +2911,7 @@ void S0ixStandby::onWake()
+@@ -2612,6 +3237,8 @@ void S0ixStandby::onWake()
  	hdaWake();
  	ishWake();
  	solWake();
 +	meiWake();
++	sramWake();
  	lanWake();
  	lpssWake();
  	// Before any driver wakes: Apple's accelerator restarts the engines later.
-@@ -2851,12 +3151,37 @@ void S0ixStandby::publish()
+@@ -2851,12 +3478,61 @@ void S0ixStandby::publish()
  		snap.pmcHaltValid = false;
  	}
  	if (snap.pmcActiveValid) {
@@ -479,23 +813,47 @@ index e541991..780ab18 100644
  		snap.pmcActiveValid = false;
  	}
 +	if (meiDev && meiSleepValid) {
-+		char t[320];
++		char t[350];
 +		snprintf(t, sizeof(t),
-+		         "00:16.0 8086:%04x: D%u(0x%04x)->D%u(0x%04x)->D%u(0x%04x)%s%s | HFSTS1=0x%08x | H_CSR %08x->%08x->%08x | ME_CSR %08x->%08x->%08x | D0I3C %08x->%08x->%08x",
++		         "00:16.0 8086:%04x: D%u(0x%04x)->D%u(0x%04x)->D%u(0x%04x)%s%s | HFS1=%08x HFS2=%08x | H_CSR %08x->%08x->%08x | ME_CSR %08x->%08x->%08x | D0I3C %08x->%08x->%08x",
 +		         meiDid, meiPmBefore & 3, meiPmBefore, meiPmHalt & 3, meiPmHalt,
 +		         meiPmWake & 3, meiPmWake, meiD0i3Done ? " d0i3-fixed" : "",
 +		         meiRestored ? " hdr-restored" : "",
-+		         meiHfsts1, meiCsrBefore, meiCsrHalt, meiCsrWake,
++		         meiHfsts1, meiHfsts2, meiCsrBefore, meiCsrHalt, meiCsrWake,
 +		         meiMeCsrBefore, meiMeCsrHalt, meiMeCsrWake,
 +		         meiD0i3Before, meiD0i3Halt, meiD0i3Wake);
 +		setProperty("MEI PCI power state", t);
 +		LOG("MEI sleep: %s", t);
 +	}
++	if (tpmReg && tpmSleepValid) {
++		char t[220];
++		snprintf(t, sizeof(t), "LOC_STATE 0x%08x->0x%08x, CTRL_STS 0x%08x->0x%08x, action=%s",
++		         tpmLocBefore, tpmLocAfter, tpmStsBefore, tpmStsAfter, tpmAction);
++		setProperty("TPM CRB sleep state", t);
++		LOG("TPM CRB sleep: %s", t);
++	}
++	if (sramDev && sramSleepValid) {
++		char t[180];
++		snprintf(t, sizeof(t), "00:14.2 8086:%04x: D%u(0x%04x)->D%u(0x%04x)->D%u(0x%04x)%s",
++		         sramDid, sramPmBefore & 3, sramPmBefore, sramPmHalt & 3, sramPmHalt,
++		         sramPmWake & 3, sramPmWake, sramRestored ? " hdr-restored" : "");
++		setProperty("SRAM PCI power state", t);
++		LOG("SRAM sleep: %s", t);
++	}
++	if (smbusDev && smbusSleepValid) {
++		char t[220];
++		snprintf(t, sizeof(t),
++		         "00:1f.4 8086:%04x: HSTSTS 0x%02x->0x%02x, SLVSTS 0x%02x->0x%02x (HSTCNT 0x%02x, AUXCTL 0x%02x, SLVCMD 0x%02x, %s)",
++		         smbusDid, smbusHstStsBefore, smbusHstStsAfter, smbusSlvStsBefore, smbusSlvStsAfter,
++		         smbusHstCnt, smbusAuxCtl, smbusSlvCmd, smbusCleared ? "cleared" : "unchanged");
++		setProperty("SMBus sleep state", t);
++		LOG("SMBus sleep: %s", t);
++	}
  
  	LOG("wake #%u: sleep type %u, SLP_S0 residency %llu us (%llu ticks)",
  	    snap.sleepCount, snap.sleepType, residencyUs, ticks);
 diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
-index a8e359f..196a516 100644
+index a8e359f..2fe1d56 100644
 --- a/S0ixStandby/S0ixStandby.hpp
 +++ b/S0ixStandby/S0ixStandby.hpp
 @@ -104,6 +104,7 @@ private:
@@ -514,7 +872,7 @@ index a8e359f..196a516 100644
  
  	// SLP_S0 blocker report: PCH IP power-gating status read at the Deep Idle
  	// halt; IPs still powered (except always-on infrastructure) are reported
-@@ -415,9 +417,30 @@ private:
+@@ -415,9 +417,63 @@ private:
  	// Read-only PMC LPM substate residency (S0i2.0 / S0i3.0 on TGL/ADL/RPL)
  	bool lpmSupported {false}, lpmSleepValid {false};
  	uint32_t lpmEn {0}, lpmRes0Sleep {0}, lpmRes0Wake {0}, lpmRes3Sleep {0}, lpmRes3Wake {0};
@@ -531,13 +889,46 @@ index a8e359f..196a516 100644
 +	UInt8 meiPmCap {0};
 +	uint16_t meiDid {0}, meiPmBefore {0}, meiPmHalt {0}, meiPmWake {0}, meiCmdBefore {0};
 +	uint32_t meiCfg[16] {};
-+	uint32_t meiHfsts1 {0};
++	uint32_t meiHfsts1 {0}, meiHfsts2 {0};
 +	uint32_t meiCsrBefore {0}, meiCsrHalt {0}, meiCsrWake {0};
 +	uint32_t meiMeCsrBefore {0}, meiMeCsrHalt {0}, meiMeCsrWake {0};
 +	uint32_t meiD0i3Before {0}, meiD0i3Halt {0}, meiD0i3Wake {0};
 +	void setupMeiPM();
 +	void meiSleep();
 +	void meiWake();
++
++	// -s0ixtpmidle: idle Intel PTT / TPM 2.0 CRB (0xFED40000) and relinquish locality 0
++	bool tpmIdle {false}, tpm2Found {false}, tpmValid {false}, tpmSleepValid {false};
++	IOMemoryMap *tpmMap {nullptr};
++	volatile uint32_t *tpmReg {nullptr};
++	uint64_t tpmCtrlAddr {0};
++	uint32_t tpmStartMethod {0}, tpmCtrlOff {0};
++	uint32_t tpmIntfId {0}, tpmLocSts {0};
++	uint32_t tpmLocBefore {0}, tpmLocAfter {0}, tpmStsBefore {0}, tpmStsAfter {0};
++	const char *tpmAction {"none"};
++	void setupTpmPM();
++	void tpmGoIdle(bool atSleep);
++
++	// -s0ixsramd3: put unbound Intel PCH Shared SRAM (00:14.2, class 0x05) into D3hot for Deep Idle halt
++	bool sramPM {false}, sramTouched {false}, sramSleepValid {false}, sramRestored {false}, sramBmeCleared {false};
++	IOPCIDevice *sramDev {nullptr};
++	UInt8 sramPmCap {0};
++	uint16_t sramDid {0}, sramPmBefore {0}, sramPmHalt {0}, sramPmWake {0}, sramCmdBefore {0};
++	uint32_t sramCfg[16] {};
++	void setupSramPM();
++	void sramSleep();
++	void sramWake();
++
++	// Intel PCH SMBus (00:1f.4) probe + opt-in -s0ixsmbus RW1C status clear at halt
++	bool smbusPM {false}, smbusSearched {false}, smbusSleepValid {false}, smbusCleared {false};
++	IOPCIDevice *smbusDev {nullptr};
++	uint16_t smbusDid {0}, smbusIoBase {0}, smbusCmd {0};
++	uint8_t smbusHostc {0};
++	uint32_t smbusTcoBase {0}, smbusTcoCtl {0};
++	uint8_t smbusHstStsBefore {0}, smbusHstStsAfter {0}, smbusSlvStsBefore {0}, smbusSlvStsAfter {0};
++	uint8_t smbusHstCnt {0}, smbusAuxCtl {0}, smbusSlvCmd {0};
++	void setupSmbusPM();
++	void smbusSleep();
  
  	// -s0ixacnortc: no RTC alarm wakes from Deep Idle while on AC
 -	bool acNoRtc {false}, onAC {false}, rtcBlocked {false};
