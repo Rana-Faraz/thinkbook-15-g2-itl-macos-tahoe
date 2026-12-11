@@ -1,7 +1,18 @@
 diff --git a/RealtekRTL8111/RealtekRTL8111Hardware.cpp b/RealtekRTL8111/RealtekRTL8111Hardware.cpp
-index 9fa86dc..c94c76b 100644
+index 9fa86dc..259d688 100644
 --- a/RealtekRTL8111/RealtekRTL8111Hardware.cpp
 +++ b/RealtekRTL8111/RealtekRTL8111Hardware.cpp
+@@ -51,8 +51,8 @@ bool RTL8111::initPCIConfigSpace(IOPCIDevice *provider)
+             IOLog("Disable PCIe ASPM.\n");
+             provider->setASPMState(this, 0);
+         } else {
+-            IOLog("Warning: Enable PCIe ASPM.\n");
+-            provider->setASPMState(this, kIOPCIELinkCtlASPM);
++            IOLog("Warning: Enable PCIe ASPM L1.\n");
++            provider->setASPMState(this, kIOPCIELinkCtlL1);
+             linuxData.aspm = 1;
+         }
+     }
 @@ -469,6 +469,16 @@ bool RTL8111::initRTL8111()
      tp->NicCustLedValue = ReadReg16(CustomLED);
      
@@ -36,36 +47,190 @@ index 9fa86dc..c94c76b 100644
      rtl8168_hw_init(tp);
      rtl8168_nic_reset(tp);
      rtl8168_powerup_pll(tp);
-@@ -652,6 +672,10 @@ void RTL8111::disableRTL8111()
-     sleepRxEnable();
-     hardwareD3Para();
-     rtl8168_powerdown_pll(tp);
+@@ -647,11 +667,48 @@ void RTL8111::disableRTL8111()
+     /* Disable all interrupts by clearing the interrupt mask. */
+     WriteReg16(IntrMask, 0);
+     WriteReg16(IntrStatus, ReadReg16(IntrStatus));
+-    
+-    rtl8168_nic_reset(tp);
+-    sleepRxEnable();
+-    hardwareD3Para();
+-    rtl8168_powerdown_pll(tp);
++
 +    if (tp->aspm && (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30)) {
-+        /* Keep PCIe PLL alive across D3hot/L1.2 so RTL8168H wakes cleanly from S0ix L1.2 (avoids 0xffffffff DeadOnRestore) */
++        /* Linux r8169_down() / s2idle path: close Rx, gate RXDV, reset NIC, disable L1 exit
++         * triggers, keep internal L1SS (ERI 0x1E2 b2), ASPM/CLKREQ, OCP L1.2 & PLL intact;
++         * skip rtl8168_powerdown_pll() and rtl8168_disable_ocp_phy_power_saving() which
++         * prevent RTL8168H from re-locking after PCIe L1.2 REFCLK removal. */
++        WriteReg32(RxConfig, ReadReg32(RxConfig) & ~(AcceptErr | AcceptRunt | AcceptBroadcast | AcceptMulticast | AcceptMyPhys | AcceptAllPhys));
++        WriteReg8(0xF2, ReadReg8(0xF2) | BIT_3);
++        mdelay(2);
++        rtl8168_nic_reset(tp);
++        WriteReg16(RxMaxSize, RX_BUF_SIZE);
++        u16 ocp = rtl8168_mac_ocp_read(tp, 0xC0AC);
++        rtl8168_mac_ocp_write(tp, 0xC0AC, ocp & ~0x1F80);
++        WriteReg8(Cfg9346, Cfg9346_Unlock);
++        WriteReg8(Config3, ReadReg8(Config3) & ~BIT_1);
++        WriteReg8(Config5, ReadReg8(Config5) | BIT_0);
++        WriteReg8(Config2, ReadReg8(Config2) | BIT_7);
 +        WriteReg8(PMCH, ReadReg8(PMCH) | BIT_7 | BIT_6);
++        WriteReg8(Cfg9346, Cfg9346_Lock);
++        u32 eri1e2 = rtl8168_eri_read(baseAddr, 0x1E2, 1, ERIAR_ExGMAC);
++        rtl8168_eri_write(baseAddr, 0x1E2, 1, eri1e2 | BIT_2, ERIAR_ExGMAC);
++        ocp = rtl8168_mac_ocp_read(tp, 0xE094);
++        rtl8168_mac_ocp_write(tp, 0xE094, ocp & 0x00FF);
++        ocp = rtl8168_mac_ocp_read(tp, 0xE092);
++        rtl8168_mac_ocp_write(tp, 0xE092, (ocp & 0xFF00) | BIT_2);
++        char sdiag[256];
++        snprintf(sdiag, sizeof(sdiag),
++                 "eri1e2=0x%02x e092=0x%04x e094=0x%04x c0ac=0x%04x pmch=0x%02x d0=0x%02x f2=0x%02x cfg2=0x%02x cfg3=0x%02x cfg5=0x%02x",
++                 (unsigned)rtl8168_eri_read(baseAddr, 0x1E2, 1, ERIAR_ExGMAC),
++                 (unsigned)rtl8168_mac_ocp_read(tp, 0xE092),
++                 (unsigned)rtl8168_mac_ocp_read(tp, 0xE094),
++                 (unsigned)rtl8168_mac_ocp_read(tp, 0xC0AC),
++                 (unsigned)ReadReg8(PMCH), (unsigned)ReadReg8(0xD0), (unsigned)ReadReg8(0xF2),
++                 (unsigned)ReadReg8(Config2), (unsigned)ReadReg8(Config3), (unsigned)ReadReg8(Config5));
++        setProperty("DiagSleep", sdiag);
++        IOLog("RTL8111 DiagSleep: %s\n", sdiag);
++    } else {
++        rtl8168_nic_reset(tp);
++        sleepRxEnable();
++        hardwareD3Para();
++        rtl8168_powerdown_pll(tp);
 +    }
      
      if (linkUp) {
          linkUp = false;
-@@ -1573,6 +1597,17 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
+@@ -1173,10 +1230,15 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
+         if (mtu > ETH_DATA_LEN)
+             WriteReg8(MTPS, 0x27);
+         
+-        WriteReg8(0xD0, ReadReg8(0xD0) | BIT_6);
+-        WriteReg8(0xF2, ReadReg8(0xF2) | BIT_6);
+-        
+-        WriteReg8(0xD0, ReadReg8(0xD0) | BIT_7);
++        if (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30) {
++            /* Linux r8169 rtl_hw_start_8168h_1: disable PFM_EN, PFM_D3COLD_EN, TX_10M_PS_EN */
++            WriteReg8(0xD0, ReadReg8(0xD0) & ~(BIT_6 | BIT_7));
++            WriteReg8(0xF2, ReadReg8(0xF2) & ~BIT_6);
++        } else {
++            WriteReg8(0xD0, ReadReg8(0xD0) | BIT_6);
++            WriteReg8(0xF2, ReadReg8(0xF2) | BIT_6);
++            WriteReg8(0xD0, ReadReg8(0xD0) | BIT_7);
++        }
+         
+         rtl8168_eri_write(baseAddr, 0xC0, 2, 0x0000, ERIAR_ExGMAC);
+         rtl8168_eri_write(baseAddr, 0xB8, 4, 0x00000000, ERIAR_ExGMAC);
+@@ -1243,10 +1305,15 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
+         
+         WriteReg8(Config3, ReadReg8(Config3) & ~Beacon_en);
+         
+-        WriteReg8(0xD0, ReadReg8(0xD0) | BIT_6);
+-        WriteReg8(0xF2, ReadReg8(0xF2) | BIT_6);
+-        
+-        WriteReg8(0xD0, ReadReg8(0xD0) | BIT_7);
++        if (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30) {
++            /* Linux r8169 rtl_hw_start_8168h_1: disable PFM_EN, PFM_D3COLD_EN, TX_10M_PS_EN */
++            WriteReg8(0xD0, ReadReg8(0xD0) & ~(BIT_6 | BIT_7));
++            WriteReg8(0xF2, ReadReg8(0xF2) & ~BIT_6);
++        } else {
++            WriteReg8(0xD0, ReadReg8(0xD0) | BIT_6);
++            WriteReg8(0xF2, ReadReg8(0xF2) | BIT_6);
++            WriteReg8(0xD0, ReadReg8(0xD0) | BIT_7);
++        }
+         
+         rtl8168_eri_write(baseAddr, 0xC0, 2, 0x0000, ERIAR_ExGMAC);
+         rtl8168_eri_write(baseAddr, 0xB8, 4, 0x00000000, ERIAR_ExGMAC);
+@@ -1363,10 +1430,15 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
+         if (mtu > ETH_DATA_LEN)
+             WriteReg8(MTPS, 0x27);
+ 
+-        WriteReg8(0xD0, ReadReg8(0xD0) | BIT_6);
+-        WriteReg8(0xF2, ReadReg8(0xF2) | BIT_6);
+-        
+-        WriteReg8(0xD0, ReadReg8(0xD0) | BIT_7);
++        if (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30) {
++            /* Linux r8169 rtl_hw_start_8168h_1: disable PFM_EN, PFM_D3COLD_EN, TX_10M_PS_EN */
++            WriteReg8(0xD0, ReadReg8(0xD0) & ~(BIT_6 | BIT_7));
++            WriteReg8(0xF2, ReadReg8(0xF2) & ~BIT_6);
++        } else {
++            WriteReg8(0xD0, ReadReg8(0xD0) | BIT_6);
++            WriteReg8(0xF2, ReadReg8(0xF2) | BIT_6);
++            WriteReg8(0xD0, ReadReg8(0xD0) | BIT_7);
++        }
+         
+         rtl8168_eri_write(baseAddr, 0xC0, 2, 0x0000, ERIAR_ExGMAC);
+         rtl8168_eri_write(baseAddr, 0xB8, 4, 0x00000000, ERIAR_ExGMAC);
+@@ -1493,6 +1565,7 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
+             }
+             break;
+     }
++    u32 eri1e2Before = 0;
+     switch (tp->mcfg) {
+         case CFG_METHOD_24:
+         case CFG_METHOD_25:
+@@ -1504,7 +1577,13 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
+         case CFG_METHOD_31:
+         case CFG_METHOD_32:
+             if (tp->aspm) {
+-                rtl8168_init_pci_offset_180(tp);
++                if (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30) {
++                    /* Force internal ExGMAC L1SS enable (ERI 0x1E2 BIT_2) even when BIOS left PCI 0x180=0. */
++                    eri1e2Before = rtl8168_eri_read(baseAddr, 0x1E2, 1, ERIAR_ExGMAC);
++                    rtl8168_enable_pci_offset_180(tp);
++                } else {
++                    rtl8168_init_pci_offset_180(tp);
++                }
+             }
+             break;
+     }
+@@ -1573,6 +1652,45 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
              if (tp->aspm) {
                  WriteReg8(Config5, ReadReg8(Config5) | BIT_0);
                  WriteReg8(Config2, ReadReg8(Config2) | BIT_7);
 +                if (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30) {
-+                    /* Linux r8169: disable L2/L3, keep D3 PLL alive, enable L1 exit & allow RTL8168H to trigger PCIe L1.2 */
++                    /* Linux r8169: enable LTR, disable L2/L3, keep D3 PLL alive, enable L1 exit & L1.2 trigger */
 +                    WriteReg8(Config3, ReadReg8(Config3) & ~BIT_1);
 +                    WriteReg8(PMCH, ReadReg8(PMCH) | BIT_7 | BIT_6);
-+                    u16 ocp = rtl8168_mac_ocp_read(tp, 0xC0AC);
++                    WriteReg8(0xB6, ReadReg8(0xB6) | BIT_0);
++                    u16 ocp = rtl8168_mac_ocp_read(tp, 0xE0A2);
++                    rtl8168_mac_ocp_write(tp, 0xE0A2, ocp | BIT_0);
++                    ocp = rtl8168_mac_ocp_read(tp, 0xE034);
++                    rtl8168_mac_ocp_write(tp, 0xE034, ocp | 0xC000);
++                    ocp = rtl8168_mac_ocp_read(tp, 0xE032);
++                    rtl8168_mac_ocp_write(tp, 0xE032, (ocp & ~0x0003) | 0x0001);
++                    ocp = rtl8168_mac_ocp_read(tp, 0xE038);
++                    rtl8168_mac_ocp_write(tp, 0xE038, ocp | BIT_0);
++                    ocp = rtl8168_mac_ocp_read(tp, 0xC0AC);
 +                    rtl8168_mac_ocp_write(tp, 0xC0AC, ocp | 0x1F80);
 +                    ocp = rtl8168_mac_ocp_read(tp, 0xE094);
 +                    rtl8168_mac_ocp_write(tp, 0xE094, ocp & 0x00FF);
 +                    ocp = rtl8168_mac_ocp_read(tp, 0xE092);
 +                    rtl8168_mac_ocp_write(tp, 0xE092, (ocp & 0xFF00) | BIT_2);
++                    char bdiag[320];
++                    snprintf(bdiag, sizeof(bdiag),
++                             "org99=0x%02x org180=0x%02x c0b2=0x%04x eri1e2=0x%02x->0x%02x e092=0x%04x e094=0x%04x c0ac=0x%04x e0a2=0x%04x e032=0x%04x e034=0x%04x e038=0x%04x b6=0x%02x pmch=0x%02x d0=0x%02x f2=0x%02x cfg2=0x%02x cfg3=0x%02x cfg5=0x%02x",
++                             (unsigned)tp->org_pci_offset_99, (unsigned)tp->org_pci_offset_180,
++                             (unsigned)rtl8168_mac_ocp_read(tp, 0xC0B2),
++                             (unsigned)eri1e2Before,
++                             (unsigned)rtl8168_eri_read(baseAddr, 0x1E2, 1, ERIAR_ExGMAC),
++                             (unsigned)rtl8168_mac_ocp_read(tp, 0xE092),
++                             (unsigned)rtl8168_mac_ocp_read(tp, 0xE094),
++                             (unsigned)rtl8168_mac_ocp_read(tp, 0xC0AC),
++                             (unsigned)rtl8168_mac_ocp_read(tp, 0xE0A2),
++                             (unsigned)rtl8168_mac_ocp_read(tp, 0xE032),
++                             (unsigned)rtl8168_mac_ocp_read(tp, 0xE034),
++                             (unsigned)rtl8168_mac_ocp_read(tp, 0xE038),
++                             (unsigned)ReadReg8(0xB6), (unsigned)ReadReg8(PMCH),
++                             (unsigned)ReadReg8(0xD0), (unsigned)ReadReg8(0xF2),
++                             (unsigned)ReadReg8(Config2), (unsigned)ReadReg8(Config3), (unsigned)ReadReg8(Config5));
++                    setProperty("DiagBoot", bdiag);
++                    IOLog("RTL8111 DiagBoot: %s\n", bdiag);
 +                }
              } else {
                  WriteReg8(Config2, ReadReg8(Config2) & ~BIT_7);
                  WriteReg8(Config5, ReadReg8(Config5) & ~BIT_0);
-@@ -2028,6 +2063,27 @@ void RTL8111::hardwareD3Para()
+@@ -2028,6 +2146,27 @@ void RTL8111::hardwareD3Para()
          case CFG_METHOD_28:
          case CFG_METHOD_29:
          case CFG_METHOD_30:
@@ -93,7 +258,7 @@ index 9fa86dc..c94c76b 100644
          case CFG_METHOD_31:
          case CFG_METHOD_32:
              WriteReg8(0xF1, ReadReg8(0xF1) & ~BIT_7);
-@@ -2071,7 +2127,9 @@ void RTL8111::hardwareD3Para()
+@@ -2071,7 +2210,9 @@ void RTL8111::hardwareD3Para()
      if (tp->mcfg == CFG_METHOD_31 || tp->mcfg == CFG_METHOD_32) {
          rtl8168_set_dash_other_fun_dev_state_change(tp, 3, 0xFD);
      }

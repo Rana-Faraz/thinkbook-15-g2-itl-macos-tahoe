@@ -1,6 +1,6 @@
 # Lenovo ThinkBook 15 G2 ITL — macOS Tahoe 26.7.3 (OpenCore 1.0.8)
 
-Complete, daily-driver **OpenCore 1.0.8** EFI, custom Tiger Lake **Iris Xe** GPU/video patches, **99% PC10 S0ix Modern Standby** sleep configuration, native **GPIO trackpad** SSDTs, and a **zero-TCC CoreAudio Speaker DSP + AirPods Hi-Fi Lock** engine for the **Lenovo ThinkBook 15 G2 ITL (`20VE`)** running **macOS Tahoe 26.7.3 (`25G342`)**.
+Complete, daily-driver **OpenCore 1.0.8** EFI, custom Tiger Lake **Iris Xe** GPU/video patches, **99.7% `S0i2.0` (`SLP_S0`) Modern Standby** sleep configuration with **0 ms RJ-45 Ethernet wake**, native **GPIO trackpad** SSDTs, and a **zero-TCC CoreAudio Speaker DSP + AirPods Hi-Fi Lock** engine for the **Lenovo ThinkBook 15 G2 ITL (`20VE`)** running **macOS Tahoe 26.7.3 (`25G342`)**.
 
 > [!IMPORTANT]
 > **Before booting this EFI:** `EFI/OC/config.plist` has been sanitized. Generate your own `MacBookPro16,2` SMBIOS (`SystemSerialNumber`, `MLB`, `SystemUUID`, and `ROM`) using [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS) and fill them in under `PlatformInfo -> Generic`.
@@ -20,12 +20,12 @@ Complete, daily-driver **OpenCore 1.0.8** EFI, custom Tiger Lake **Iris Xe** GPU
 | **NVMe SSD** | WDC PC SN530 256 GB (PCIe Gen3 x4, TRIM enabled) | `NVMeFix 1.1.3` | Working |
 | **Wi-Fi** | Intel AX201 (`8086:A0F0`) | Custom `ForbiddenItlwm 0.7.0` (`next-release` + BTCOEX setter ack, native Airport + AWDL + WPA3) | **Working (AirDrop + Continuity)** |
 | **Bluetooth** | Intel AX201 (`8087:0026`) | `IntelBluetoothFirmware 2.5.1` + `BlueToolFixup 2.7.2` + `BTLEAdvFixup 0.9.12` (`next-release` + PR `#162` AX201 fix) | **Working (AirDrop + Instant Hotspot)** |
-| **Ethernet** | Realtek `RTL8168H/8111H` (`10EC:8168`, `CFG_METHOD_29`) | Custom `RealtekRTL8111 3.0.4` (keeps `ClkReqEn`/`ASPM_en` + MAC OCP `0xE092[2]` L1.2 across sleep) | **Working (S0ix L1.2-ready)** |
+| **Ethernet** | Realtek `RTL8168H/8111H` (`10EC:8168`, `CFG_METHOD_29`) | Custom `RealtekRTL8111 3.0.5` (forces ExGMAC `ERI 0x1E2[2]` L1SS + Linux `r8169` LTR & `s2idle` suspend) | **Working (S0i2.0 L1.2 + 0 ms Wake)** |
 | **Audio** | Realtek ALC257 (`layout-id=11`) | `SimpleHDA 1.0.3` + `WhateverXe` SimpleHDA sandbox allowlist + `ThinkBookStudio.driver` + `TBAudioEngine` | **Working (6-Band Speaker DSP + AirPods Hi-Fi)** |
 | **Trackpad** | Synaptics `SYNA2BA6` (`06CB:CE2D`) over I2C0 | `VoodooI2C` + `VoodooI2CHID` + `SSDT-TPAD` (**native GPIO pin 196**, no polling) | **Working (Native Gestures + Drag-and-Drop)** |
 | **Keyboard** | Internal PS/2 | `VoodooPS2Controller 2.3.7` | Working |
 | **EC / Fan / Battery** | Lenovo `VPC2004` (`VPC0`) + `DYTC` Rev 5 | `YogaSMC 1.5.3` + `SMCBatteryManager` + `ECEnabler` | **Working (6 SMC sensors, Conservation, PerfMode)** |
-| **Sleep** | Modern Standby (S0ix Deep Idle) | Custom `S0ixStandby 0.9.1` (`-s0ixo2pm`, `-s0ixnortc`) + `DeepIdleInputWake 1.1.1` + `SSDT-DEEPIDLE` + `SSDT-LIDWAKE` | **99% PC10 / 99% CC7, S0i2.0 + Lid Wake** |
+| **Sleep** | Modern Standby (S0ix Deep Idle) | Custom `S0ixStandby 0.9.1` (`-s0ixo2pm`, `-s0ixmeipm`, `-s0ixtpmidle`, `-s0ixsramd3`, `-s0ixsmbus`, `-s0ixl12boot`, `-s0ixnortc`, `-s0ixrefclk`) + `DeepIdleInputWake 1.1.1` + `SSDT-DEEPIDLE` + `SSDT-LIDWAKE` | **99.7% S0i2.0 (`SLP_S0`), 99% PC10 / CC7, 0% drop/20 min** |
 | **Apple Services** | iCloud, App Store, AirDrop, AirPlay to Mac, Sidecar, Continuity Camera | `ForbiddenItlwm` + `BTLEAdvFixup` + `FeatureUnlock 1.1.8` | **Working** |
 | **Fingerprint** | ELAN `04F3:0C4B` | Disabled via `USBMap` (no macOS Touch ID support) | Disabled |
 | **SD Card Reader** | O2 Micro `1217:8621` (`SEABIRD1`) | Driverless; initialized & quiesced before D3hot via `S0ixStandby -s0ixo2pm` + `s0ixltrignore=0x144` | Quiesced for S0ix |
@@ -46,7 +46,7 @@ Complete, daily-driver **OpenCore 1.0.8** EFI, custom Tiger Lake **Iris Xe** GPU
 | **4K (`3840×2160`) VP9 HW Decode (`XeVP9`)** | **473.4 fps** (`2.11 ms/frame`) | **5/5 frames bit-exact MD5** vs `libvpx-vp9`, works in Safari & Chrome |
 | **1080p HEVC (H.265) HW Encode (`XeHEVCEncoder`)** | **78.6 fps** (`12.73 ms/frame`) | HuC-free Gen12 VDEnc + HCP |
 | **4K (`3840×2160`) HEVC HW Encode (`XeHEVCEncoder`)** | **46.3 fps** (`21.59 ms/frame`) | HuC-free Gen12 VDEnc + HCP |
-| **S0ix Modern Standby (49.1 min real sleep)** | **99% PC10, 99% CC7, DC9** | 0 dark wakes, 0 GPU resets, clean lid-open wake (`GPE 0x6E`) |
+| **S0ix Modern Standby (`SLP_S0` / `S0i2.0`)** | **99.7% `S0i2.0` (`1,321.7 s` / ~22 min)** | **99% PC10, 99% CC7, `0%` battery drop over 20 min unplugged**, `0 ms` RJ-45 wake (`tries=0`), `135 ms` wake span, 0 GPU resets, 0 dark wakes on battery |
 
 ---
 
@@ -63,11 +63,14 @@ Built on top of [`labrouss/WhateverXe`](https://github.com/labrouss/WhateverXe) 
 - **CCS0 ForceWake Underflow Fix (`#298`) & USB-C HBR3 4K120 (`#289`):** Prevents post-hang ForceWake refcount underflow loops and enables HBR3 (rate `30`) on Tiger Lake Type-C DisplayPort Alt Mode.
 - **Sandbox Short-Circuit + `SimpleHDA` Allowlist (`kern_xe_data_access.cpp` / `kern_xe_data_policy.hpp`):** Short-circuits whitelisted read-only/RX GPU & Apple-signed `/Library/Audio/Plug-Ins/SimpleHDA/AppleHDAHALPlugIn.bundle` checks **before** calling `Sandbox.kext`'s `originalOpen`/`originalMap`, eliminating `MTLCompilerService` and audio daemon sandbox denial storms while keeping AMFI signature enforcement intact.
 
-### 1b. Custom S0ix Modern Standby & Wake-Speed Patches (`patches/`)
-- **`RealtekRTL8111.kext` (`patches/realtek-rtl8111-8168h-s0ix-l12.patch`):** Fixes `RTL8168H` (`CFG_METHOD_29`) S0ix L1.2 blocker — stops `hardwareD3Para()` from clearing `ClkReqEn` (`Config2 BIT_7`), `ASPM_en` (`Config5 BIT_0`), and PCIe offset `0x99`/`0x180` before D3 sleep, and programs Linux `r8169` MAC OCP `0xE094` + `0xE092 |= BIT_2` (`L1.2 trigger`).
-- **`S0ixStandby.kext 0.9.1` (`patches/s0ixstandby-thinkbook-o2-nortc.patch`):** Adds `-s0ixo2pm` (Linux `sdhci-pci-o2micro.c` `SEABIRD1` `1217:8621` PCIe init + BME/INTx quiesce before D3hot, paired with `s0ixltrignore=0x144` covering `SOUTHPORT_C`) and `-s0ixnortc` (blocks spurious macOS RTC dark wakes during Deep Idle on both AC and battery).
+### 1b. Custom S0ix Modern Standby (`99.7% S0i2.0`) & Wake-Speed Patches (`patches/`)
+- **`RealtekRTL8111.kext 3.0.5` (`patches/realtek-rtl8111-8168h-s0ix-l12.patch`):** Fixes both `RTL8168H` (`CFG_METHOD_29`) S0ix `SPC` blocking and post-L1.2 `DeadOnRestore` — forces ExGMAC internal L1SS enable (`ERI 0x1E2 BIT_2` `0x00 → 0x04`) and Linux `r8169` LTR registers (`0xE0A2`, `0xB6`, `0xE032/34/38`), enables ASPM L1 only (no L0s), clears `DLLPR`/`MISC_1` (`PFM_EN`/`PFM_D3COLD_EN`/`TX_10M_PS_EN`), programs MAC OCP `0xE094` + `0xE092 |= BIT_2`, and uses the clean Linux `r8169_down()` `s2idle` suspend path (skipping `rtl8168_powerdown_pll()` so `2c:00.0` wakes cleanly from `L1.2` in `0 ms`).
+- **`S0ixStandby.kext 0.9.1` (`patches/s0ixstandby-thinkbook-o2-nortc.patch`):**
+  - **`-s0ixl12 -s0ixl12keep -s0ixl12boot`:** Arms `PCI-PM L1.1 + L1.2` + `T_POWER_ON`/`CMRT` (`150 µs`) on `00:1d.0 -> 2c:00.0` at boot in **`D0`/`L0`** (PCIe §5.5.4 compliant; `ASPM L1.1/L1.2` stays off while awake), letting `SPC` (`SOUTHPORT_C`) power-gate cleanly for `99.7% S0i2.0` while waking `2c:00.0` in `0 ms` with zero `DeadOnRestore`.
+  - **`-s0ixmeipm` + `-s0ixtpmidle` + `-s0ixsramd3` + `-s0ixsmbus`:** Releases Intel CSME (`00:16.0`) from `AppleIntelMEIDriver`'s stuck `H_RST` + RW1C `H_IS` into clean BAR0 `D0i3` + `D3hot`, idles/relinquishes Intel PTT fTPM 2.0 (`0xFED40000` `LOC_STATE 0x83 → 0x81`, leaving it untouched at sleep once closed), places unbound PCH Shared SRAM (`00:14.2`) in `D3hot`, and clears stale SMBus (`00:1f.4`) RW1C status bits (`CSME_PG_STS = 1`, `SMBUS_VNN_REQ_STS = 0`).
+  - **`-s0ixo2pm` + `s0ixltrignore=0x144` + `-s0ixnortc` + `-s0ixrefclk`:** Quiesces O2 Micro `SEABIRD1` (`1217:8621`) before D3hot, ignores idle `SATA`/`ME`/`SOUTHPORT_C` LTR, blocks spurious macOS RTC dark wakes on both AC and battery, and applies Intel display `SOUTH_CHICKEN1` refclk workaround `Wa_14010685332`.
 - **`ForbiddenItlwm` & `BTLEAdvFixup` (`patches/forbiddenitlwm-btleadv-ax201-tahoe.patch`):** Built from `next-release` (`66929c1`) + PR `#162` (Intel AX201 Device Privacy Mode `0x204E`, zero-IRK skip, ≤3 HCI burst cap for `-btleadvirklist`) + clean Skywalk `setBTCOEX_PROFILE`/`setBTCOEX_EXT_PROFILE`/`setBTCOEX_PROFILE_ACTIVE` setter acknowledgements to stop `airportd` `-536870201` wake storms.
-- **Empty SATA `00:17.0` Hide & `CPUFriendDataProvider` DarkWake Cleanup:** Spoofs `class-code = <ffffffff>` on `PciRoot(0x0)/Pci(0x17,0x0)` so `AppleAHCIPort` stops wasting ~606 ms probing empty Port 0 on every wake (and `-s0ixd3` puts `00:17.0` into D3hot), and zeros `DarkWakeBackgroundTasks` / `SleepServices` / `NotificationWake` / `TCPKeepAliveDuringSleep` in `CPUFriendDataProvider.kext`.
+- **Empty SATA `00:17.0` Exclusion & `CPUFriendDataProvider` DarkWake Cleanup:** Excludes `com.apple.driver.AppleAHCIPort` (`Kernel -> Block`, `Strategy = Exclude`) so `00:17.0` drops from `1,106 ms → 2 ms` on wake and enters `D3hot` via `-s0ixd3` (`SATA_D3 = 1`), and zeros `DarkWakeBackgroundTasks` / `SleepServices` / `NotificationWake` / `TCPKeepAliveDuringSleep` in `CPUFriendDataProvider.kext`.
 
 ### 2. 15.5 ns `impostor.dylib` Hot-Path Patcher (`patches/patch_impostor_fast_dladdr.py`)
 In `WhateverXe-Graphics 0.4.6`, `impostor.dylib` calls `dladdr()` (~3,850 ns scanning the dyld symbol table) on every `_attachment`, `_render`, and `_renderPass` call in `WindowServer` and Safari. `patches/patch_impostor_fast_dladdr.py` installs a byte-verified 105-byte x86_64 trampoline at `0x09f0` calling `dyld_image_path_containing_address()` (~15.5 ns/call, with automatic `_dladdr` fallback), eliminating Metal render-pass CPU overhead.
