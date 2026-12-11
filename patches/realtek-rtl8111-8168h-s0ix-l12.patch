@@ -1,14 +1,63 @@
 diff --git a/RealtekRTL8111/RealtekRTL8111Hardware.cpp b/RealtekRTL8111/RealtekRTL8111Hardware.cpp
-index 9fa86dc..d5eba49 100644
+index 9fa86dc..c94c76b 100644
 --- a/RealtekRTL8111/RealtekRTL8111Hardware.cpp
 +++ b/RealtekRTL8111/RealtekRTL8111Hardware.cpp
-@@ -1573,6 +1573,13 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
+@@ -469,6 +469,16 @@ bool RTL8111::initRTL8111()
+     tp->NicCustLedValue = ReadReg16(CustomLED);
+     
+     exitOOB();
++    if (tp->aspm && (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30)) {
++        /* Linux r8169 rtl_hw_start: disable ASPM, CLKREQ, L1.2 trigger & L2/L3 before EPHY/HW init */
++        u16 ocp = rtl8168_mac_ocp_read(tp, 0xE092);
++        rtl8168_mac_ocp_write(tp, 0xE092, ocp & 0xFF00);
++        WriteReg8(Cfg9346, Cfg9346_Unlock);
++        WriteReg8(Config2, ReadReg8(Config2) & ~BIT_7);
++        WriteReg8(Config5, ReadReg8(Config5) & ~BIT_0);
++        WriteReg8(Config3, ReadReg8(Config3) & ~BIT_1);
++        WriteReg8(Cfg9346, Cfg9346_Lock);
++    }
+     rtl8168_hw_init(tp);
+     rtl8168_nic_reset(tp);
+     
+@@ -627,6 +637,16 @@ void RTL8111::enableRTL8111()
+     polling = false;
+     
+     exitOOB();
++    if (tp->aspm && (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30)) {
++        /* Linux r8169 rtl_hw_start: disable ASPM, CLKREQ, L1.2 trigger & L2/L3 before EPHY/HW init */
++        u16 ocp = rtl8168_mac_ocp_read(tp, 0xE092);
++        rtl8168_mac_ocp_write(tp, 0xE092, ocp & 0xFF00);
++        WriteReg8(Cfg9346, Cfg9346_Unlock);
++        WriteReg8(Config2, ReadReg8(Config2) & ~BIT_7);
++        WriteReg8(Config5, ReadReg8(Config5) & ~BIT_0);
++        WriteReg8(Config3, ReadReg8(Config3) & ~BIT_1);
++        WriteReg8(Cfg9346, Cfg9346_Lock);
++    }
+     rtl8168_hw_init(tp);
+     rtl8168_nic_reset(tp);
+     rtl8168_powerup_pll(tp);
+@@ -652,6 +672,10 @@ void RTL8111::disableRTL8111()
+     sleepRxEnable();
+     hardwareD3Para();
+     rtl8168_powerdown_pll(tp);
++    if (tp->aspm && (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30)) {
++        /* Keep PCIe PLL alive across D3hot/L1.2 so RTL8168H wakes cleanly from S0ix L1.2 (avoids 0xffffffff DeadOnRestore) */
++        WriteReg8(PMCH, ReadReg8(PMCH) | BIT_7 | BIT_6);
++    }
+     
+     if (linkUp) {
+         linkUp = false;
+@@ -1573,6 +1597,17 @@ void RTL8111::setupRTL8111(UInt16 newIntrMitigate, bool enableInterrupts)
              if (tp->aspm) {
                  WriteReg8(Config5, ReadReg8(Config5) | BIT_0);
                  WriteReg8(Config2, ReadReg8(Config2) | BIT_7);
 +                if (tp->mcfg == CFG_METHOD_29 || tp->mcfg == CFG_METHOD_30) {
-+                    /* Linux r8169: reset ephy tx/rx disable timer & allow RTL8168H to trigger PCIe L1.2 */
-+                    u16 ocp = rtl8168_mac_ocp_read(tp, 0xE094);
++                    /* Linux r8169: disable L2/L3, keep D3 PLL alive, enable L1 exit & allow RTL8168H to trigger PCIe L1.2 */
++                    WriteReg8(Config3, ReadReg8(Config3) & ~BIT_1);
++                    WriteReg8(PMCH, ReadReg8(PMCH) | BIT_7 | BIT_6);
++                    u16 ocp = rtl8168_mac_ocp_read(tp, 0xC0AC);
++                    rtl8168_mac_ocp_write(tp, 0xC0AC, ocp | 0x1F80);
++                    ocp = rtl8168_mac_ocp_read(tp, 0xE094);
 +                    rtl8168_mac_ocp_write(tp, 0xE094, ocp & 0x00FF);
 +                    ocp = rtl8168_mac_ocp_read(tp, 0xE092);
 +                    rtl8168_mac_ocp_write(tp, 0xE092, (ocp & 0xFF00) | BIT_2);
@@ -16,17 +65,20 @@ index 9fa86dc..d5eba49 100644
              } else {
                  WriteReg8(Config2, ReadReg8(Config2) & ~BIT_7);
                  WriteReg8(Config5, ReadReg8(Config5) & ~BIT_0);
-@@ -2028,6 +2035,24 @@ void RTL8111::hardwareD3Para()
+@@ -2028,6 +2063,27 @@ void RTL8111::hardwareD3Para()
          case CFG_METHOD_28:
          case CFG_METHOD_29:
          case CFG_METHOD_30:
 +            if (tp->aspm) {
-+                /* S0ix/L1.2: keep ASPM_en (Config5 b0), ClkReqEn (Config2 b7), and OCP L1.2 enabled across D3 sleep */
++                /* S0ix/L1.2: disable L1 exit triggers & L2/L3, keep ASPM_en (Config5 b0), ClkReqEn (Config2 b7), and OCP L1.2 enabled across D3 sleep */
++                u16 ocp = rtl8168_mac_ocp_read(tp, 0xC0AC);
++                rtl8168_mac_ocp_write(tp, 0xC0AC, ocp & ~0x1F80);
 +                WriteReg8(Cfg9346, Cfg9346_Unlock);
++                WriteReg8(Config3, ReadReg8(Config3) & ~BIT_1);
 +                WriteReg8(Config5, ReadReg8(Config5) | BIT_0);
 +                WriteReg8(Config2, ReadReg8(Config2) | BIT_7);
 +                WriteReg8(Cfg9346, Cfg9346_Lock);
-+                u16 ocp = rtl8168_mac_ocp_read(tp, 0xE094);
++                ocp = rtl8168_mac_ocp_read(tp, 0xE094);
 +                rtl8168_mac_ocp_write(tp, 0xE094, ocp & 0x00FF);
 +                ocp = rtl8168_mac_ocp_read(tp, 0xE092);
 +                rtl8168_mac_ocp_write(tp, 0xE092, (ocp & 0xFF00) | BIT_2);
@@ -41,7 +93,7 @@ index 9fa86dc..d5eba49 100644
          case CFG_METHOD_31:
          case CFG_METHOD_32:
              WriteReg8(0xF1, ReadReg8(0xF1) & ~BIT_7);
-@@ -2071,7 +2096,9 @@ void RTL8111::hardwareD3Para()
+@@ -2071,7 +2127,9 @@ void RTL8111::hardwareD3Para()
      if (tp->mcfg == CFG_METHOD_31 || tp->mcfg == CFG_METHOD_32) {
          rtl8168_set_dash_other_fun_dev_state_change(tp, 3, 0xFD);
      }
