@@ -1,5 +1,5 @@
 diff --git a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
-index a35ad06..c7d3659 100644
+index a35ad06..821599c 100644
 --- a/S0ixStandby/S0ixPci.cpp
 +++ b/S0ixStandby/S0ixPci.cpp
 @@ -811,8 +811,10 @@ void S0ixStandby::l12Apply()
@@ -14,7 +14,19 @@ index a35ad06..c7d3659 100644
  		// Already on is left alone only if T_POWER_ON is also what we would
  		// program on both ends; firmware sometimes enables L1.2 with ctl2 0.
  		if ((p1 & 1) && (d1 & 1) &&
-@@ -841,9 +843,9 @@ void S0ixStandby::l12Apply()
+@@ -822,6 +824,11 @@ void S0ixStandby::l12Apply()
+ 		l.saved[2] = d1; l.saved[3] = e.dev->configRead32(e.l1ssCap + 0x0C);
+ 		l.lnkSaved[0] = p.dev->configRead16(p.pcieCap + 0x10);
+ 		l.lnkSaved[1] = e.dev->configRead16(e.pcieCap + 0x10);
++		for (uint32_t c = 0; c < 16; c++) l.epCfg[c] = e.dev->configRead32((UInt8)(c * 4));
++		l.epIsStorage = ((l.epCfg[2] >> 24) == 0x01u);
++		l.pDevCtl2 = p.dev->configRead16(p.pcieCap + 0x28);
++		l.epDevCtl2 = e.dev->configRead16(e.pcieCap + 0x28);
++		l.epLtrMax = e.ltrCap ? e.dev->configRead32(e.ltrCap + 4) : 0u;
+ 		const uint16_t epClk = l.clkpm ? (uint16_t)(1u << 8) : 0;
+ 
+ 		// ASPM L1 off (endpoint first); CLKREQ# on with -s0ixclkpm.
+@@ -841,9 +848,9 @@ void S0ixStandby::l12Apply()
  		// L1.2 enables on: what was set before plus PCI-PM L1.2 (port first).
  		p.dev->configWrite32(p.l1ssCap + 8, np | (p1 & kL1ssL12Mask) | 1u);
  		e.dev->configWrite32(e.l1ssCap + 8, nd | (d1 & kL1ssL12Mask) | 1u);
@@ -27,7 +39,7 @@ index a35ad06..c7d3659 100644
  		if (l.clkpm) l12ClkSet++;
  		l.active = true;
  		l12Applied++;
-@@ -853,25 +855,42 @@ void S0ixStandby::l12Apply()
+@@ -853,25 +860,85 @@ void S0ixStandby::l12Apply()
  
  void S0ixStandby::l12Restore()
  {
@@ -52,20 +64,58 @@ index a35ad06..c7d3659 100644
 -		// LnkCtl as macOS had it (ASPM, CLKREQ#), port first.
 -		p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
 -		e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
-+		bool epAlive = false;
++		const char *recov = "direct";
++		bool epAlive = false, didSbr = false;
 +		uint32_t vid = 0xFFFFFFFFu;
 +		int tries = 0;
-+		for (; tries < 500; tries++) {
++		for (; tries < 50; tries++) {
 +			vid = e.dev->configRead32(kIOPCIConfigVendorID);
 +			if (vid != 0xFFFFFFFFu) { epAlive = true; break; }
 +			IODelay(100);
 +		}
-+		uint16_t epm = epAlive ? e.dev->configRead16(e.pmCap + 4) : 0xFFFFu;
-+		uint16_t psta = p.dev->configRead16(p.pcieCap + 0x12);
-+		snCat(l12WakeDiag, sizeof(l12WakeDiag), dn,
-+		      snprintf(l12WakeDiag + dn, sizeof(l12WakeDiag) - dn, "%s%02x:00.0 %s vid=%08x pm=%04x portSta=%04x tries=%d",
-+		               dn ? "; " : "", e.bus, epAlive ? "ok" : "DEAD", vid, epm, psta, tries));
-+		if (!l12Keep) {
++		// Layer 1 recovery: if link lost DLLLA after L1.2/SPC_PG exit, disable ASPM and retrain link.
++		if (!epAlive) {
++			recov = "retrain";
++			p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)((l.lnkSaved[0] & ~0x0003u) | 0x0020u));
++			for (int t = 0; t < 500; t++) {
++				uint16_t sta = p.dev->configRead16(p.pcieCap + 0x12);
++				vid = e.dev->configRead32(kIOPCIConfigVendorID);
++				if ((sta & 0x2000u) && vid != 0xFFFFFFFFu) { epAlive = true; tries = t; break; }
++				IODelay(100);
++			}
++		}
++		// Layer 2 recovery: for non-storage single endpoints still dead (DLLLA=0), issue Secondary Bus Reset (SBR).
++		if (!epAlive && !l.epIsStorage && p.portType == 4) {
++			recov = "sbr";
++			p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)(l.lnkSaved[0] & ~0x0003u));
++			p.dev->configWrite32(p.l1ssCap + 8, l.saved[0] & ~kL1ssL12Mask);
++			p.dev->configWrite32(p.l1ssCap + 0x0C, l.saved[1]);
++			uint16_t bctl = p.dev->configRead16(0x3E);
++			p.dev->configWrite16(0x3E, (uint16_t)((bctl & ~0x0002u) | 0x0040u)); // assert SBR, mask SERR
++			(void)p.dev->configRead16(0x3E);
++			IODelay(10000); // 10 ms reset pulse
++			p.dev->configWrite16(0x3E, (uint16_t)(bctl & ~0x0040u)); // deassert SBR, restore SERR
++			(void)p.dev->configRead16(0x3E);
++			IODelay(25000); // 25 ms Trhfa settle
++			for (int t = 0; t < 1750; t++) {
++				uint16_t sta = p.dev->configRead16(p.pcieCap + 0x12);
++				vid = e.dev->configRead32(kIOPCIConfigVendorID);
++				if ((sta & 0x2000u) && vid != 0xFFFFFFFFu) { epAlive = true; didSbr = true; tries = t; break; }
++				IODelay(100);
++			}
++		}
++		if (didSbr && epAlive) {
++			// Restore endpoint PCI header, LTR, and LnkCtl so IOPCIFamily & driver wake cleanly.
++			for (uint32_t c = 4; c <= 9; c++) e.dev->configWrite32((UInt8)(c * 4), l.epCfg[c]);
++			e.dev->configWrite32(0x0C, l.epCfg[3]);
++			e.dev->configWrite32(0x3C, l.epCfg[15]);
++			if (e.ltrCap && l.epLtrMax) e.dev->configWrite32(e.ltrCap + 4, l.epLtrMax);
++			p.dev->configWrite16(p.pcieCap + 0x28, l.pDevCtl2);
++			e.dev->configWrite16(e.pcieCap + 0x28, l.epDevCtl2);
++			p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
++			e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
++			e.dev->configWrite16(0x04, (uint16_t)l.epCfg[1]);
++		} else if (!l12Keep) {
 +			// ASPM L1 off (endpoint first).
 +			if (epAlive) e.dev->configWrite16(e.pcieCap + 0x10, (uint16_t)((l.lnkSaved[1] & ~0x0003u) | epClk));
 +			p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)(l.lnkSaved[0] & ~0x0003u));
@@ -81,6 +131,11 @@ index a35ad06..c7d3659 100644
 +			p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
 +			if (epAlive) e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
 +		}
++		uint16_t epm = epAlive ? e.dev->configRead16(e.pmCap + 4) : 0xFFFFu;
++		uint16_t psta = p.dev->configRead16(p.pcieCap + 0x12);
++		snCat(l12WakeDiag, sizeof(l12WakeDiag), dn,
++		      snprintf(l12WakeDiag + dn, sizeof(l12WakeDiag) - dn, "%s%02x:00.0 %s(%s) vid=%08x pm=%04x portSta=%04x tries=%d",
++		               dn ? "; " : "", e.bus, epAlive ? "ok" : "DEAD", recov, vid, epm, psta, tries));
  		l.active = false;
  	}
  }
@@ -908,7 +963,7 @@ index e541991..86273ee 100644
  	LOG("wake #%u: sleep type %u, SLP_S0 residency %llu us (%llu ticks)",
  	    snap.sleepCount, snap.sleepType, residencyUs, ticks);
 diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
-index a8e359f..0ecec79 100644
+index a8e359f..9e52f4b 100644
 --- a/S0ixStandby/S0ixStandby.hpp
 +++ b/S0ixStandby/S0ixStandby.hpp
 @@ -104,6 +104,7 @@ private:
@@ -927,7 +982,15 @@ index a8e359f..0ecec79 100644
  
  	// SLP_S0 blocker report: PCH IP power-gating status read at the Deep Idle
  	// halt; IPs still powered (except always-on infrastructure) are reported
-@@ -390,7 +392,8 @@ private:
+@@ -386,11 +388,15 @@ private:
+ 		uint8_t port, ep;              // indexes into pci[]
+ 		uint32_t ctl1Port, ctl1Dev, ctl2, saved[4];
+ 		uint16_t lnkSaved[2];          // LnkCtl of port, endpoint at the sleep action
+-		bool active, clkpm;            // clkpm: CLKREQ# enabled by -s0ixclkpm
++		uint32_t epCfg[16];            // endpoint 64-byte PCI header saved before L1.2
++		uint16_t pDevCtl2, epDevCtl2;  // PCIe DevCtl2 (LTR enable) of port, endpoint
++		uint32_t epLtrMax;             // endpoint LTR cap max snoop/no-snoop
++		bool active, clkpm, epIsStorage; // clkpm: CLKREQ# enabled by -s0ixclkpm
  	};
  	L12Link l12[kMaxL12] {};
  	uint32_t l12Count {0}, l12Applied {0}, l12AlreadyOn {0}, l12NotD3 {0}, l12ClkSet {0};
@@ -937,7 +1000,7 @@ index a8e359f..0ecec79 100644
  	void l12Setup();
  	void l12Apply();
  	void l12Restore();
-@@ -415,9 +418,63 @@ private:
+@@ -415,9 +421,63 @@ private:
  	// Read-only PMC LPM substate residency (S0i2.0 / S0i3.0 on TGL/ADL/RPL)
  	bool lpmSupported {false}, lpmSleepValid {false};
  	uint32_t lpmEn {0}, lpmRes0Sleep {0}, lpmRes0Wake {0}, lpmRes3Sleep {0}, lpmRes3Wake {0};
