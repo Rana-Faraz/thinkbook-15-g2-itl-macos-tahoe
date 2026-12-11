@@ -267,7 +267,7 @@ index 38ffe4b..ad10741 100644
  				static uint32_t count {};
  				record[0] = __sync_add_and_fetch(&count, 1);
 diff --git a/WhateverXe/kern_xe_data_access.cpp b/WhateverXe/kern_xe_data_access.cpp
-index d6db1e9..f905ca8 100644
+index d6db1e9..8f2415f 100644
 --- a/WhateverXe/kern_xe_data_access.cpp
 +++ b/WhateverXe/kern_xe_data_access.cpp
 @@ -45,6 +45,10 @@ bool allowed(void *vnode, bool executable) {
@@ -290,7 +290,7 @@ index d6db1e9..f905ca8 100644
 -        if (OSIncrementAtomic(&readGrants) < 4) SYSLOG("wex", "GPU Data read admitted");
 +    // Short-circuit whitelisted read-only GPU/SimpleHDA accesses before Sandbox
 +    // logs a deny(1) violation and wakes sandboxd; AMFI runs independently.
-+    if (XeDataPolicy::readOnly(mode) && allowed(vnode, false)) {
++    if (XeDataPolicy::readOnlyOpen(mode) && allowed(vnode, false)) {
 +        if (OSIncrementAtomic(&readGrants) < 4) SYSLOG("wex", "GPU/Audio Data read admitted");
          return 0;
      }
@@ -311,7 +311,7 @@ index d6db1e9..f905ca8 100644
  }
  
 diff --git a/WhateverXe/kern_xe_data_policy.hpp b/WhateverXe/kern_xe_data_policy.hpp
-index 1d8ac9f..2ac0037 100644
+index 1d8ac9f..4216753 100644
 --- a/WhateverXe/kern_xe_data_policy.hpp
 +++ b/WhateverXe/kern_xe_data_policy.hpp
 @@ -3,13 +3,16 @@
@@ -359,7 +359,7 @@ index 1d8ac9f..2ac0037 100644
      // WebKit already permits Data reads; allow executable maps of fixed GPU images.
      if (!path || !executable) return Client::None;
      constexpr const char data[] = "/System/Volumes/Data";
-@@ -40,14 +61,21 @@ inline Client clientForFile(const char *path, bool executable) {
+@@ -40,16 +61,26 @@ inline Client clientForFile(const char *path, bool executable) {
      constexpr const char va[] = "/Library/GPUBundles/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/";
      if (!strncmp(path, va, sizeof(va)-1)) {
          path += sizeof(va)-1;
@@ -382,7 +382,12 @@ index 1d8ac9f..2ac0037 100644
 +        Client::WebKitGPU : Client::None;
  }
  inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
++// Allows FREAD plus benign read-only open/dir flags (O_NONBLOCK, O_EVTONLY, O_DIRECTORY, O_SYMLINK, O_CLOEXEC),
++// strictly rejecting write/create/truncate/append bits.
++inline bool readOnlyOpen(int mode) { return (mode & 1) != 0 && (mode & ~0x01308005) == 0; }
  inline bool executeOnly(int prot, int flags) {
+     return (prot == 4 || prot == 5) && (flags & 3) == 2; // RX/X, MAP_PRIVATE.
+ }
 diff --git a/tests/xe_data_policy.cpp b/tests/xe_data_policy.cpp
 index c836630..b8f8391 100644
 --- a/tests/xe_data_policy.cpp

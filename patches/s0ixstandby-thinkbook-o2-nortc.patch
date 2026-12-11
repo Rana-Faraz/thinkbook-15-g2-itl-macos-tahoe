@@ -1,5 +1,5 @@
 diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
-index e541991..84cf02b 100644
+index e541991..338d0de 100644
 --- a/S0ixStandby/S0ixStandby.cpp
 +++ b/S0ixStandby/S0ixStandby.cpp
 @@ -357,6 +357,7 @@ bool S0ixStandby::start(IOService *provider)
@@ -10,15 +10,17 @@ index e541991..84cf02b 100644
  	dsmEnabled = !bootArg("-s0ixnodsm");
  	// GPU reset at Deep Idle wake: on by default (Gen11/Gen12 iGPU only,
  	// decided in setupGPU); -s0ixnogpureset turns it off. -s0ixgpuprobe adds
-@@ -388,6 +389,7 @@ bool S0ixStandby::start(IOService *provider)
+@@ -387,7 +388,9 @@ bool S0ixStandby::start(IOService *provider)
+ 	// (HDA power gating for S0i3.0, brandonedley #7); needs -s0ixhdapm.
  	{ uint32_t v = 0; if (PE_parse_boot_argn("s0ixhdapg", &v, sizeof(v))) { hdaPgValue = v; hdaPgSet = true; } }
  	refclkWA = bootArg("-s0ixrefclk");
++	meiPM = bootArg("-s0ixmeipm");
  	acNoRtc = bootArg("-s0ixacnortc");
 +	allNoRtc = bootArg("-s0ixnortc");
  	ecWake = bootArg("-s0ixecwake");
  	uint32_t fn = 0;
  	if (PE_parse_boot_argn("s0ixfn", &fn, sizeof(fn)))
-@@ -482,15 +484,15 @@ bool S0ixStandby::start(IOService *provider)
+@@ -482,19 +485,21 @@ bool S0ixStandby::start(IOService *provider)
  		setProperty("Wi-Fi driver", "pending (checked 30 s after boot)");
  	}
  
@@ -37,7 +39,13 @@ index e541991..84cf02b 100644
  	}
  
  	traceSetup();
-@@ -1039,6 +1041,64 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
+ 	setupWakeInfo();
++	probeL0ix();
++	if (!meiPM) setProperty("MEI PCI PM", "off (boot-arg -s0ixmeipm)");
+ 
+ 	if (workLoop) {
+ 		battTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::battTimerFired);
+@@ -1039,6 +1044,64 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
  	LOG("RTS522A: %s", msg);
  }
  
@@ -102,7 +110,7 @@ index e541991..84cf02b 100644
  void S0ixStandby::scanUnbound()
  {
  	if (!d3Unbound || !d3Lock) return;
-@@ -1087,6 +1147,8 @@ void S0ixStandby::scanUnbound()
+@@ -1087,6 +1150,8 @@ void S0ixStandby::scanUnbound()
  
  	if (rtsxPM)
  		for (uint32_t i = 0; i < n; i++) rtsxPowerDown(found[i]);
@@ -111,7 +119,126 @@ index e541991..84cf02b 100644
  
  	IOLockLock(d3Lock);
  	for (uint32_t i = 0; i < d3Count; i++) OSSafeReleaseNULL(d3Dev[i]);
-@@ -2055,8 +2117,9 @@ bool S0ixStandby::setupRtcBlock()
+@@ -1815,6 +1880,118 @@ void S0ixStandby::solWake()
+ 	solPmWake = solDev->configRead16(solPmCap + 4);
+ }
+ 
++void S0ixStandby::probeL0ix()
++{
++	if (!lps0) return;
++	OSObject *res = nullptr;
++	const char *src = nullptr;
++	if (lps0->evaluateObject("L0IX", &res) == kIOReturnSuccess && res) {
++		src = "L0IX";
++	} else {
++		OSSafeReleaseNULL(res);
++		static const uint8_t guid[16] = {
++			0x2e, 0x51, 0xa6, 0x57, 0x79, 0x39, 0x9d, 0x4e,
++			0x97, 0x08, 0xff, 0x13, 0xb2, 0x50, 0x89, 0x72
++		};
++		OSData *uuid = OSData::withBytes(guid, sizeof(guid));
++		OSNumber *rev = OSNumber::withNumber((unsigned long long)0, 32);
++		OSNumber *fn = OSNumber::withNumber((unsigned long long)1, 32);
++		OSArray *args = OSArray::withCapacity(1);
++		if (uuid && rev && fn && args) {
++			OSObject *params[4] = { uuid, rev, fn, args };
++			if (lps0->evaluateObject("_DSM", &res, params, 4) == kIOReturnSuccess && res)
++				src = "_DSM(57a6512e fn 1)";
++		}
++		OSSafeReleaseNULL(uuid); OSSafeReleaseNULL(rev); OSSafeReleaseNULL(fn); OSSafeReleaseNULL(args);
++	}
++	OSData *buf = OSDynamicCast(OSData, res);
++	if (buf && buf->getLength() >= 24) {
++		const uint8_t *b = static_cast<const uint8_t *>(buf->getBytesNoCopy());
++		for (uint32_t i = 0; i < 6; i++) l0ixReq[i] = OSReadLittleInt32(b, i * 4u);
++		l0ixValid = true;
++		char msg[180];
++		snprintf(msg, sizeof(msg), "%s (%u B) row0: %08x %08x %08x %08x %08x %08x",
++		         src, (unsigned)buf->getLength(),
++		         l0ixReq[0], l0ixReq[1], l0ixReq[2], l0ixReq[3], l0ixReq[4], l0ixReq[5]);
++		setProperty("BIOS L0IX S0i2.0 req", msg);
++		LOG("BIOS L0IX %s", msg);
++	} else {
++		setProperty("BIOS L0IX S0i2.0 req", res ? "non-buffer object" : "not exposed by PEPD");
++	}
++	OSSafeReleaseNULL(res);
++}
++
++void S0ixStandby::setupMeiPM()
++{
++	if (!meiPM || meiDev) return;
++	OSDictionary *match = serviceMatching("IOPCIDevice");
++	OSIterator *it = match ? getMatchingServices(match) : nullptr;
++	OSSafeReleaseNULL(match);
++	if (!it) return;
++	while (OSObject *o = it->getNextObject()) {
++		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
++		if (!dev || dev->getBusNumber() != 0 || dev->getDeviceNumber() != 0x16 || dev->getFunctionNumber() != 0)
++			continue;
++		uint32_t id = dev->configRead32(kIOPCIConfigVendorID);
++		if ((id & 0xFFFFu) != 0x8086u) continue;
++		UInt8 pm = 0;
++		if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pm) || !pm) continue;
++		dev->retain();
++		meiDev = dev;
++		meiPmCap = pm;
++		meiDid = (uint16_t)(id >> 16);
++		break;
++	}
++	it->release();
++	if (meiDev) {
++		uint16_t pm = meiDev->configRead16(meiPmCap + 4);
++		char buf[120];
++		snprintf(buf, sizeof(buf), "00:16.0 8086:%04x: armed (-s0ixmeipm, D%u, No_Soft_Reset %s)",
++		         meiDid, pm & 3, (pm & 8) ? "yes" : "no");
++		setProperty("MEI PCI PM", buf);
++		LOG("MEI %s", buf);
++	} else {
++		setProperty("MEI PCI PM", "no Intel MEI function at 00:16.0 found");
++	}
++}
++
++void S0ixStandby::meiSleep()
++{
++	meiTouched = false;
++	meiSleepValid = false;
++	meiRestored = false;
++	if (!meiPM || !meiDev || !meiPmCap) return;
++	meiPmBefore = meiDev->configRead16(meiPmCap + 4);
++	if (meiPmBefore == 0xFFFF) return;
++	if ((meiPmBefore & 3) == 0) {
++		for (uint32_t i = 0; i < 16; i++) meiCfg[i] = meiDev->configRead32((UInt8)(i * 4));
++		meiDev->configWrite16(meiPmCap + 4, (uint16_t)((meiPmBefore & ~0x8003u) | 3u));
++		meiTouched = true;
++	}
++	meiPmHalt = meiDev->configRead16(meiPmCap + 4);
++	meiSleepValid = true;
++}
++
++void S0ixStandby::meiWake()
++{
++	if (!meiDev || !meiPmCap) return;
++	if (meiTouched) {
++		meiDev->configWrite16(meiPmCap + 4, (uint16_t)(meiDev->configRead16(meiPmCap + 4) & ~0x8003u));
++		IODelay(10000);
++		bool reset = false;
++		for (uint32_t i = 4; i <= 9; i++)
++			if (meiDev->configRead32((UInt8)(i * 4)) != meiCfg[i]) reset = true;
++		if (reset) {
++			for (uint32_t i = 4; i <= 9; i++) meiDev->configWrite32((UInt8)(i * 4), meiCfg[i]);
++			meiDev->configWrite32(0x3C, meiCfg[15]);
++			meiDev->configWrite16(0x04, (uint16_t)meiCfg[1]);
++			meiRestored = true;
++		}
++		meiTouched = false;
++	}
++	meiPmWake = meiDev->configRead16(meiPmCap + 4);
++}
++
+ 
+ // ---------------------------------------------------------------------------
+ // Sleep / wake
+@@ -2055,8 +2232,9 @@ bool S0ixStandby::setupRtcBlock()
  		return false;
  	}
  	pm1EnPort = (uint16_t)port;
@@ -123,7 +250,23 @@ index e541991..84cf02b 100644
  	setProperty("AC RTC wake block", buf);
  	LOG("AC RTC wake block %s", buf);
  	return true;
-@@ -2560,7 +2623,7 @@ void S0ixStandby::onSleep()
+@@ -2501,6 +2679,7 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
+ 		if (self->hdaCgMask) self->setupHdaPM();
+ 		if (self->ishPM) self->setupIshPM();
+ 		if (self->solPM) self->setupSolPM();
++		if (self->meiPM) self->setupMeiPM();
+ 		if (self->lanPM) self->setupLanPM();
+ 		if (self->lpssPM) self->setupLpssPM();
+ 		if (self->pciDump || self->l12Enabled) self->setupPciDump();
+@@ -2535,6 +2714,7 @@ void S0ixStandby::onSleep()
+ 	if (lastSleepType == kSleepTypeDeepIdle) hdaSleep();
+ 	if (lastSleepType == kSleepTypeDeepIdle) ishSleep(); else ishSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
++	if (lastSleepType == kSleepTypeDeepIdle) meiSleep();
+ 	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
+ 	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
+@@ -2560,7 +2740,7 @@ void S0ixStandby::onSleep()
  	}
  	// Last step: nothing after us may touch PM1_EN before the halt.
  	rtcBlocked = false;
@@ -132,8 +275,48 @@ index e541991..84cf02b 100644
  		// Two layers: the RTC's own alarm interrupt enable (CMOS register B
  		// AIE), so no alarm event is raised at all, and the ACPI fixed event
  		// enable RTC_EN, cleared again at the quiesce action in case the
+@@ -2612,6 +2792,7 @@ void S0ixStandby::onWake()
+ 	hdaWake();
+ 	ishWake();
+ 	solWake();
++	meiWake();
+ 	lanWake();
+ 	lpssWake();
+ 	// Before any driver wakes: Apple's accelerator restarts the engines later.
+@@ -2851,12 +3032,31 @@ void S0ixStandby::publish()
+ 		snap.pmcHaltValid = false;
+ 	}
+ 	if (snap.pmcActiveValid) {
++		if (l0ixValid && lpmSupported && (counterAddr & 0xFFFu) == 0x93Cu) {
++			uint32_t miss[6] {};
++			for (uint32_t i = 0; i < 6; i++) {
++				uint32_t lat = pmcSnapActive[(0x1C3Cu - 0x1000u) / 4u + i];
++				miss[i] = l0ixReq[i] & ~lat;
++			}
++			char mb[160];
++			snprintf(mb, sizeof(mb), "%08x %08x %08x %08x %08x %08x",
++			         miss[0], miss[1], miss[2], miss[3], miss[4], miss[5]);
++			setProperty("BIOS L0IX S0i2.0 missing", mb);
++			LOG("BIOS L0IX S0i2.0 missing: %s", mb);
++		}
+ 		if (OSData *d = OSData::withBytes(pmcSnapActive, sizeof(pmcSnapActive))) {
+ 			setProperty("PMC page after halt", d);
+ 			d->release();
+ 		}
+ 		snap.pmcActiveValid = false;
+ 	}
++	if (meiDev && meiSleepValid) {
++		char t[200];
++		snprintf(t, sizeof(t), "00:16.0 8086:%04x: D%u (0x%04x) before, D%u (0x%04x) halt, D%u (0x%04x) wake%s",
++		         meiDid, meiPmBefore & 3, meiPmBefore, meiPmHalt & 3, meiPmHalt,
++		         meiPmWake & 3, meiPmWake, meiRestored ? "; header restored" : "");
++		setProperty("MEI PCI power state", t);
++	}
+ 
+ 	LOG("wake #%u: sleep type %u, SLP_S0 residency %llu us (%llu ticks)",
+ 	    snap.sleepCount, snap.sleepType, residencyUs, ticks);
 diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
-index a8e359f..3ebd8f3 100644
+index a8e359f..c2f4b06 100644
 --- a/S0ixStandby/S0ixStandby.hpp
 +++ b/S0ixStandby/S0ixStandby.hpp
 @@ -104,6 +104,7 @@ private:
@@ -152,8 +335,23 @@ index a8e359f..3ebd8f3 100644
  
  	// SLP_S0 blocker report: PCH IP power-gating status read at the Deep Idle
  	// halt; IPs still powered (except always-on infrastructure) are reported
-@@ -417,7 +419,8 @@ private:
+@@ -415,9 +417,23 @@ private:
+ 	// Read-only PMC LPM substate residency (S0i2.0 / S0i3.0 on TGL/ADL/RPL)
+ 	bool lpmSupported {false}, lpmSleepValid {false};
  	uint32_t lpmEn {0}, lpmRes0Sleep {0}, lpmRes0Wake {0}, lpmRes3Sleep {0}, lpmRes3Wake {0};
++	uint32_t l0ixReq[6] {};
++	bool l0ixValid {false};
++	void probeL0ix();
++
++	// -s0ixmeipm: put Intel MEI/HECI (00:16.0) in D3hot for Deep Idle halt, restore at wake
++	bool meiPM {false}, meiTouched {false}, meiSleepValid {false}, meiRestored {false};
++	IOPCIDevice *meiDev {nullptr};
++	UInt8 meiPmCap {0};
++	uint16_t meiDid {0}, meiPmBefore {0}, meiPmHalt {0}, meiPmWake {0};
++	uint32_t meiCfg[16] {};
++	void setupMeiPM();
++	void meiSleep();
++	void meiWake();
  
  	// -s0ixacnortc: no RTC alarm wakes from Deep Idle while on AC
 -	bool acNoRtc {false}, onAC {false}, rtcBlocked {false};

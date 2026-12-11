@@ -243,13 +243,6 @@
 	<dict>
 		<key>Add</key>
 		<dict>
-			<key>PciRoot(0x0)/Pci(0x17,0x0)</key>
-			<dict>
-				<key>class-code</key>
-				<data>
-				/////w==
-				</data>
-			</dict>
 			<key>PciRoot(0x0)/Pci(0x1f,0x3)</key>
 			<dict>
 				<key>alc-layout-id</key>
@@ -844,7 +837,24 @@
 			</dict>
 		</array>
 		<key>Block</key>
-		<array/>
+		<array>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>Comment</key>
+				<string>Block AppleAHCIPort on empty SATA 00:17.0 (-606ms wake + unlocks SATA_D3 for S0i2.0)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Identifier</key>
+				<string>com.apple.driver.AppleAHCIPort</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>Strategy</key>
+				<string>Disable</string>
+			</dict>
+		</array>
 		<key>Emulate</key>
 		<dict>
 			<key>Cpuid1Data</key>
@@ -1062,7 +1072,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 -allow3d -disablegfxfirmware -nodisplaysleepDC6 -wex-tgl-edp-keep -wex-tgl-s0-csb-resync -wex-g15-vp9 wexg15unimem=3072 -wex-tgl-media-pg -wex-hevc-enc -wex-tglva-pitch-fix -s0ixd3 -s0ixo2pm -s0ixhdapm s0ixhdapg=0 -s0ixwifipm -s0ixpwrbtnwake -s0ixl12 -s0ixclkpm -s0ixlanpm s0ixltrignore=0x144 -s0ixnortc -s0ixpmcdump -s0ixpcidump -btleadv -btleadvlocalkeys -btleadvirklist -btleadvnodupfilter -itlwmwpa3</string>
+				<string>keepsyms=1 -allow3d -disablegfxfirmware -nodisplaysleepDC6 -wex-tgl-edp-keep -wex-tgl-s0-csb-resync -wex-g15-vp9 wexg15unimem=3072 -wex-tgl-media-pg -wex-hevc-enc -wex-tglva-pitch-fix -s0ixd3 -s0ixo2pm -s0ixhdapm s0ixhdapg=0 -s0ixwifipm -s0ixpwrbtnwake -s0ixl12 -s0ixclkpm -s0ixlanpm s0ixltrignore=0x144 -s0ixnortc -s0ixrefclk -s0ixpmcdump -s0ixpcidump -btleadv -btleadvlocalkeys -btleadvirklist -btleadvnodupfilter -itlwmwpa3</string>
 				<key>csr-active-config</key>
 				<data>
 				AwgAAA==
