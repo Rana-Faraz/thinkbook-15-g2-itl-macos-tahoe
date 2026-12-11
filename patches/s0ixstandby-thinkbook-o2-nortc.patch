@@ -1,5 +1,5 @@
 diff --git a/S0ixStandby/S0ixPci.cpp b/S0ixStandby/S0ixPci.cpp
-index a35ad06..821599c 100644
+index a35ad06..0bf03e1 100644
 --- a/S0ixStandby/S0ixPci.cpp
 +++ b/S0ixStandby/S0ixPci.cpp
 @@ -811,8 +811,10 @@ void S0ixStandby::l12Apply()
@@ -39,7 +39,7 @@ index a35ad06..821599c 100644
  		if (l.clkpm) l12ClkSet++;
  		l.active = true;
  		l12Applied++;
-@@ -853,25 +860,85 @@ void S0ixStandby::l12Apply()
+@@ -853,25 +860,174 @@ void S0ixStandby::l12Apply()
  
  void S0ixStandby::l12Restore()
  {
@@ -139,8 +139,97 @@ index a35ad06..821599c 100644
  		l.active = false;
  	}
  }
++
++void S0ixStandby::rpD3Sleep()
++{
++	rpD3Count = 0;
++	rpD3Ran = false;
++	rpD3Diag[0] = 0;
++	for (uint32_t i = 0; i < pciCount && rpD3Count < kMaxL12; i++) {
++		PciRec &p = pci[i];
++		if (!p.dev || p.portType != 4 || !p.pmCap || !p.pcieCap) continue;
++		uint8_t sec = p.dev->configRead8(0x19);
++		if (!sec) continue;
++		int d = -1;
++		for (uint32_t j = 0; j < pciCount; j++)
++			if (pci[j].bus == sec && pci[j].slot == 0 && pci[j].fn == 0) { d = (int)j; break; }
++		if (d < 0) continue;
++		PciRec &e = pci[d];
++		if (!e.dev || !e.pmCap) continue;
++		// Never touch storage controllers (e.g. NVMe) or links already in PCI-PM L1.2.
++		uint32_t ecls = e.dev->configRead32(0x08);
++		if (ecls == 0xFFFFFFFFu || (ecls >> 24) == 0x01u) continue;
++		uint16_t epm = e.dev->configRead16(e.pmCap + 4);
++		if (epm == 0xFFFFu || (epm & 3u) != 3u) continue;
++		if (p.l1ssCap && e.l1ssCap) {
++			uint32_t p1 = p.dev->configRead32(p.l1ssCap + 8);
++			uint32_t d1 = e.dev->configRead32(e.l1ssCap + 8);
++			if (p1 != 0xFFFFFFFFu && d1 != 0xFFFFFFFFu && (p1 & 1u) && (d1 & 1u)) continue;
++		}
++		uint16_t ppm = p.dev->configRead16(p.pmCap + 4);
++		if (ppm == 0xFFFFu || (ppm & 3u) != 0u) continue;
++		RpD3Link &r = rpD3[rpD3Count++];
++		r = RpD3Link {};
++		r.port = (uint8_t)i;
++		r.ep = (uint8_t)d;
++		r.pmBefore = ppm;
++		r.devCtl2 = p.dev->configRead16(p.pcieCap + 0x28);
++		r.lnkCtl = p.dev->configRead16(p.pcieCap + 0x10);
++		for (uint32_t c = 0; c < 16; c++) r.cfg[c] = p.dev->configRead32((UInt8)(c * 4));
++		p.dev->configWrite16(p.pmCap + 4, (uint16_t)((ppm & ~0x8003u) | 3u));
++		r.pmHalt = p.dev->configRead16(p.pmCap + 4);
++		r.active = true;
++	}
++	rpD3Ran = true;
++}
++
++void S0ixStandby::rpD3Wake()
++{
++	rpD3Diag[0] = 0;
++	size_t dn = 0;
++	for (uint32_t i = rpD3Count; i-- > 0;) {
++		RpD3Link &r = rpD3[i];
++		if (!r.active) continue;
++		PciRec &p = pci[r.port], &e = pci[r.ep];
++		uint16_t cur = p.dev->configRead16(p.pmCap + 4);
++		p.dev->configWrite16(p.pmCap + 4, (uint16_t)(cur & ~0x8003u));
++		IODelay(10000);
++		r.pmWake = p.dev->configRead16(p.pmCap + 4);
++		// Restore Type-1 bridge config header if root port lost state across D3hot.
++		bool needHdr = (p.dev->configRead32(0x18) != r.cfg[6]) ||
++		               (p.dev->configRead32(0x20) != r.cfg[8]) ||
++		               (p.dev->configRead32(0x24) != r.cfg[9]);
++		if (needHdr) {
++			for (uint32_t c = 4; c <= 12; c++) p.dev->configWrite32((UInt8)(c * 4), r.cfg[c]);
++			p.dev->configWrite32(0x0C, r.cfg[3]);
++			p.dev->configWrite32(0x3C, r.cfg[15]);
++			p.dev->configWrite16(0x04, (uint16_t)r.cfg[1]);
++			r.restored = true;
++		}
++		p.dev->configWrite16(p.pcieCap + 0x28, r.devCtl2);
++		p.dev->configWrite16(p.pcieCap + 0x10, r.lnkCtl);
++		bool epAlive = false;
++		uint32_t vid = 0xFFFFFFFFu;
++		int tries = 0;
++		for (; tries < 500; tries++) {
++			uint16_t sta = p.dev->configRead16(p.pcieCap + 0x12);
++			vid = e.dev->configRead32(kIOPCIConfigVendorID);
++			if ((sta & 0x2000u) && vid != 0xFFFFFFFFu) { epAlive = true; break; }
++			IODelay(100);
++		}
++		uint16_t psta = p.dev->configRead16(p.pcieCap + 0x12);
++		uint16_t epm = epAlive ? e.dev->configRead16(e.pmCap + 4) : 0xFFFFu;
++		snCat(rpD3Diag, sizeof(rpD3Diag), dn,
++		      snprintf(rpD3Diag + dn, sizeof(rpD3Diag) - dn,
++		               "%s%02x:%02x.%x D%u(%04x)->D%u(%04x)->D%u(%04x)%s -> %02x:00.0 %s vid=%08x pm=%04x sta=%04x tries=%d",
++		               dn ? "; " : "", p.bus, p.slot, p.fn,
++		               r.pmBefore & 3, r.pmBefore, r.pmHalt & 3, r.pmHalt, r.pmWake & 3, r.pmWake,
++		               r.restored ? " hdr" : "", e.bus, epAlive ? "ok" : "DEAD", vid, epm, psta, tries));
++		r.active = false;
++	}
++}
 diff --git a/S0ixStandby/S0ixStandby.cpp b/S0ixStandby/S0ixStandby.cpp
-index e541991..86273ee 100644
+index e541991..b83c94b 100644
 --- a/S0ixStandby/S0ixStandby.cpp
 +++ b/S0ixStandby/S0ixStandby.cpp
 @@ -357,6 +357,7 @@ bool S0ixStandby::start(IOService *provider)
@@ -151,15 +240,16 @@ index e541991..86273ee 100644
  	dsmEnabled = !bootArg("-s0ixnodsm");
  	// GPU reset at Deep Idle wake: on by default (Gen11/Gen12 iGPU only,
  	// decided in setupGPU); -s0ixnogpureset turns it off. -s0ixgpuprobe adds
-@@ -379,6 +380,7 @@ bool S0ixStandby::start(IOService *provider)
+@@ -379,6 +380,8 @@ bool S0ixStandby::start(IOService *provider)
  	pciDump = bootArg("-s0ixpcidump");
  	l12Enabled = bootArg("-s0ixl12");
  	l12ClkPM = l12Enabled && bootArg("-s0ixclkpm");
 +	l12Keep = l12Enabled && bootArg("-s0ixl12keep");
++	rpD3Enabled = bootArg("-s0ixrpd3");
  	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixltrignore", &m, sizeof(m))) ltrIgnoreMask = m; }
  	{ uint32_t d = 0; if (PE_parse_boot_argn("s0ixishdelay", &d, sizeof(d)) && d <= 3600) ishDelayS = d; }
  	if (!solPM) setProperty("SOL PCI PM", "off (-s0ixnosold3)");
-@@ -387,7 +389,12 @@ bool S0ixStandby::start(IOService *provider)
+@@ -387,7 +390,12 @@ bool S0ixStandby::start(IOService *provider)
  	// (HDA power gating for S0i3.0, brandonedley #7); needs -s0ixhdapm.
  	{ uint32_t v = 0; if (PE_parse_boot_argn("s0ixhdapg", &v, sizeof(v))) { hdaPgValue = v; hdaPgSet = true; } }
  	refclkWA = bootArg("-s0ixrefclk");
@@ -172,7 +262,7 @@ index e541991..86273ee 100644
  	ecWake = bootArg("-s0ixecwake");
  	uint32_t fn = 0;
  	if (PE_parse_boot_argn("s0ixfn", &fn, sizeof(fn)))
-@@ -420,6 +427,7 @@ bool S0ixStandby::start(IOService *provider)
+@@ -420,6 +428,7 @@ bool S0ixStandby::start(IOService *provider)
  
  	bool meter = setupMeter();
  	setupHpetFix();
@@ -180,7 +270,7 @@ index e541991..86273ee 100644
  	if (!meter)
  		LOG("no usable LPIT SLP_S0 counter; residency will not be reported");
  	if (pmcDump && counterPage) {
-@@ -482,19 +490,22 @@ bool S0ixStandby::start(IOService *provider)
+@@ -482,19 +491,22 @@ bool S0ixStandby::start(IOService *provider)
  		setProperty("Wi-Fi driver", "pending (checked 30 s after boot)");
  	}
  
@@ -206,7 +296,7 @@ index e541991..86273ee 100644
  
  	if (workLoop) {
  		battTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::battTimerFired);
-@@ -594,6 +605,13 @@ void S0ixStandby::free()
+@@ -594,6 +606,13 @@ void S0ixStandby::free()
  	OSSafeReleaseNULL(wifiDev);
  	OSSafeReleaseNULL(hdaDev);
  	OSSafeReleaseNULL(solDev);
@@ -220,7 +310,7 @@ index e541991..86273ee 100644
  	ishReg = nullptr;
  	OSSafeReleaseNULL(ishMap);
  	OSSafeReleaseNULL(ishDev);
-@@ -1039,6 +1057,64 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
+@@ -1039,6 +1058,64 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
  	LOG("RTS522A: %s", msg);
  }
  
@@ -285,7 +375,7 @@ index e541991..86273ee 100644
  void S0ixStandby::scanUnbound()
  {
  	if (!d3Unbound || !d3Lock) return;
-@@ -1087,6 +1163,8 @@ void S0ixStandby::scanUnbound()
+@@ -1087,6 +1164,8 @@ void S0ixStandby::scanUnbound()
  
  	if (rtsxPM)
  		for (uint32_t i = 0; i < n; i++) rtsxPowerDown(found[i]);
@@ -294,7 +384,7 @@ index e541991..86273ee 100644
  
  	IOLockLock(d3Lock);
  	for (uint32_t i = 0; i < d3Count; i++) OSSafeReleaseNULL(d3Dev[i]);
-@@ -1815,6 +1893,524 @@ void S0ixStandby::solWake()
+@@ -1815,6 +1894,524 @@ void S0ixStandby::solWake()
  	solPmWake = solDev->configRead16(solPmCap + 4);
  }
  
@@ -819,7 +909,7 @@ index e541991..86273ee 100644
  
  // ---------------------------------------------------------------------------
  // Sleep / wake
-@@ -2055,8 +2651,9 @@ bool S0ixStandby::setupRtcBlock()
+@@ -2055,8 +2652,9 @@ bool S0ixStandby::setupRtcBlock()
  		return false;
  	}
  	pm1EnPort = (uint16_t)port;
@@ -831,7 +921,7 @@ index e541991..86273ee 100644
  	setProperty("AC RTC wake block", buf);
  	LOG("AC RTC wake block %s", buf);
  	return true;
-@@ -2501,6 +3098,9 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -2501,9 +3099,12 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
  		if (self->hdaCgMask) self->setupHdaPM();
  		if (self->ishPM) self->setupIshPM();
  		if (self->solPM) self->setupSolPM();
@@ -840,8 +930,12 @@ index e541991..86273ee 100644
 +		self->setupSmbusPM();
  		if (self->lanPM) self->setupLanPM();
  		if (self->lpssPM) self->setupLpssPM();
- 		if (self->pciDump || self->l12Enabled) self->setupPciDump();
-@@ -2535,6 +3135,10 @@ void S0ixStandby::onSleep()
+-		if (self->pciDump || self->l12Enabled) self->setupPciDump();
++		if (self->pciDump || self->l12Enabled || self->rpD3Enabled) self->setupPciDump();
+ 		self->publishLog();
+ 		sender->setTimeoutMS(60000);
+ 	}
+@@ -2535,11 +3136,16 @@ void S0ixStandby::onSleep()
  	if (lastSleepType == kSleepTypeDeepIdle) hdaSleep();
  	if (lastSleepType == kSleepTypeDeepIdle) ishSleep(); else ishSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
@@ -852,7 +946,13 @@ index e541991..86273ee 100644
  	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
  	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
-@@ -2560,7 +3164,7 @@ void S0ixStandby::onSleep()
+ 	if (lastSleepType == kSleepTypeDeepIdle && l12Enabled) l12Apply(); else l12Ran = false;
+ 	if (pciDump) pciSleep();
++	if (lastSleepType == kSleepTypeDeepIdle && rpD3Enabled) rpD3Sleep(); else rpD3Ran = false;
+ 	lpmSleepValid = false;
+ 	// The LPM registers sit in the same PMC page as the SLP_S0 counter only
+ 	// when that counter is PWRM+0x193C (TGL/ADL-P/RPL-P); checked here.
+@@ -2560,7 +3166,7 @@ void S0ixStandby::onSleep()
  	}
  	// Last step: nothing after us may touch PM1_EN before the halt.
  	rtcBlocked = false;
@@ -861,7 +961,7 @@ index e541991..86273ee 100644
  		// Two layers: the RTC's own alarm interrupt enable (CMOS register B
  		// AIE), so no alarm event is raised at all, and the ACPI fixed event
  		// enable RTC_EN, cleared again at the quiesce action in case the
-@@ -2592,7 +3196,6 @@ void S0ixStandby::onWake()
+@@ -2592,7 +3198,6 @@ void S0ixStandby::onWake()
  		rtcBlockCount++;
  	}
  	ltrIgnoreWake();
@@ -869,15 +969,16 @@ index e541991..86273ee 100644
  	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
  	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
  	// switch it off for the whole session when ACPI had already re-enabled it,
-@@ -2605,6 +3208,7 @@ void S0ixStandby::onWake()
+@@ -2605,6 +3210,8 @@ void S0ixStandby::onWake()
  		dsmExit();
  		entered = false;
  	}
 +	if (l12Enabled) l12Restore();
++	if (rpD3Enabled) rpD3Wake();
  	if (lpmSleepValid && counterPage) {
  		lpmRes0Wake = counterPage[(0x1C80u - 0x1000u) / 4u];
  		lpmRes3Wake = counterPage[(0x1C8Cu - 0x1000u) / 4u];
-@@ -2612,6 +3216,8 @@ void S0ixStandby::onWake()
+@@ -2612,6 +3219,8 @@ void S0ixStandby::onWake()
  	hdaWake();
  	ishWake();
  	solWake();
@@ -886,7 +987,7 @@ index e541991..86273ee 100644
  	lanWake();
  	lpssWake();
  	// Before any driver wakes: Apple's accelerator restarts the engines later.
-@@ -2795,9 +3401,10 @@ void S0ixStandby::publish()
+@@ -2795,11 +3404,16 @@ void S0ixStandby::publish()
  	}
  	publishLtr();
  	if (l12Enabled && l12Ran) {
@@ -899,8 +1000,14 @@ index e541991..86273ee 100644
 +		         l12WakeDiag[0] ? " | wake: " : "", l12WakeDiag);
  		setProperty("PCI-PM L1.2 last sleep", lb);
  	}
++	if (rpD3Enabled && rpD3Ran) {
++		setProperty("Root-port D3 last sleep", rpD3Diag[0] ? rpD3Diag : "no eligible root port");
++		LOG("RP D3: %s", rpD3Diag[0] ? rpD3Diag : "none");
++	}
  	if (ltrIgnoreMask && ltrIgnoreDone) {
-@@ -2851,12 +3458,61 @@ void S0ixStandby::publish()
+ 		char lb[96];
+ 		snprintf(lb, sizeof(lb), "LTR_IGNORE 0x%08x -> 0x%08x for the halt, restored at wake", ltrIgnoreSaved, ltrIgnoreHalt);
+@@ -2851,12 +3465,61 @@ void S0ixStandby::publish()
  		snap.pmcHaltValid = false;
  	}
  	if (snap.pmcActiveValid) {
@@ -963,7 +1070,7 @@ index e541991..86273ee 100644
  	LOG("wake #%u: sleep type %u, SLP_S0 residency %llu us (%llu ticks)",
  	    snap.sleepCount, snap.sleepType, residencyUs, ticks);
 diff --git a/S0ixStandby/S0ixStandby.hpp b/S0ixStandby/S0ixStandby.hpp
-index a8e359f..9e52f4b 100644
+index a8e359f..c78a8f8 100644
 --- a/S0ixStandby/S0ixStandby.hpp
 +++ b/S0ixStandby/S0ixStandby.hpp
 @@ -104,6 +104,7 @@ private:
@@ -982,7 +1089,7 @@ index a8e359f..9e52f4b 100644
  
  	// SLP_S0 blocker report: PCH IP power-gating status read at the Deep Idle
  	// halt; IPs still powered (except always-on infrastructure) are reported
-@@ -386,11 +388,15 @@ private:
+@@ -386,14 +388,32 @@ private:
  		uint8_t port, ep;              // indexes into pci[]
  		uint32_t ctl1Port, ctl1Dev, ctl2, saved[4];
  		uint16_t lnkSaved[2];          // LnkCtl of port, endpoint at the sleep action
@@ -1000,7 +1107,24 @@ index a8e359f..9e52f4b 100644
  	void l12Setup();
  	void l12Apply();
  	void l12Restore();
-@@ -415,9 +421,63 @@ private:
++	// -s0ixrpd3: put non-storage root ports whose endpoint is in D3hot (without L1.2)
++	// into D3hot for the Deep Idle halt and back to D0 right after dsmExit().
++	struct RpD3Link {
++		uint8_t port, ep;
++		uint32_t cfg[16];
++		uint16_t pmBefore, pmHalt, pmWake, devCtl2, lnkCtl;
++		bool active, restored;
++	};
++	RpD3Link rpD3[kMaxL12] {};
++	uint32_t rpD3Count {0};
++	bool rpD3Enabled {false}, rpD3Ran {false};
++	char rpD3Diag[256] {};
++	void rpD3Sleep();
++	void rpD3Wake();
+ 	void setupPciDump();
+ 	void pciCapture(PciRec &r);
+ 	void pciSleep();
+@@ -415,9 +435,63 @@ private:
  	// Read-only PMC LPM substate residency (S0i2.0 / S0i3.0 on TGL/ADL/RPL)
  	bool lpmSupported {false}, lpmSleepValid {false};
  	uint32_t lpmEn {0}, lpmRes0Sleep {0}, lpmRes0Wake {0}, lpmRes3Sleep {0}, lpmRes3Wake {0};
