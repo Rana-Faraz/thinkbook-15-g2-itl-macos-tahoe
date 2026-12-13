@@ -25,7 +25,7 @@ Complete, daily-driver **OpenCore 1.0.8** EFI, custom Tiger Lake **Iris Xe** GPU
 | **Trackpad** | Synaptics `SYNA2BA6` (`06CB:CE2D`) over I2C0 | `VoodooI2C` + `VoodooI2CHID` + `SSDT-TPAD` (**native GPIO pin 196**, no polling) | **Working (Native Gestures + Drag-and-Drop)** |
 | **Keyboard** | Internal PS/2 | `VoodooPS2Controller 2.3.7` | Working |
 | **EC / Fan / Battery** | Lenovo `VPC2004` (`VPC0`) + `DYTC` Rev 5 | `YogaSMC 1.5.3` + `SMCBatteryManager` + `ECEnabler` | **Working (6 SMC sensors, Conservation, PerfMode)** |
-| **Sleep** | Modern Standby (S0ix Deep Idle) | Custom `S0ixStandby 0.9.1` (`-s0ixo2pm`, `-s0ixmeipm`, `-s0ixtpmidle`, `-s0ixsramd3`, `-s0ixsmbus`, `-s0ixl12boot`, `-s0ixnortc`, `-s0ixrefclk`) + `DeepIdleInputWake 1.1.1` + `SSDT-DEEPIDLE` + `SSDT-LIDWAKE` | **99.7% S0i2.0 (`SLP_S0`), 99% PC10 / CC7, 0% drop/20 min** |
+| **Sleep** | Modern Standby (S0ix Deep Idle) | Custom `S0ixStandby 0.9.1` (`-s0ixo2pm`, `-s0ixmeipm`, `-s0ixtpmidle`, `-s0ixsramd3`, `-s0ixsmbus`, `-s0ixl12boot`, `-s0ixnortc`, `-s0ixrefclk`) + `DeepIdleInputWake 1.1.1` + `SSDT-DEEPIDLE` + `SSDT-LIDWAKE` | **99.86% S0i2.0 (`SLP_S0`), 99% PC10 / CC7, `~0.48 W` (`1.30%/hr`)** |
 | **Apple Services** | iCloud, App Store, AirDrop, AirPlay to Mac, Sidecar, Continuity Camera | `ForbiddenItlwm` + `BTLEAdvFixup` + `FeatureUnlock 1.1.8` | **Working** |
 | **Fingerprint** | ELAN `04F3:0C4B` | Disabled via `USBMap` (no macOS Touch ID support) | Disabled |
 | **SD Card Reader** | O2 Micro `1217:8621` (`SEABIRD1`) | Driverless; initialized & quiesced before D3hot via `S0ixStandby -s0ixo2pm` + `s0ixltrignore=0x144` | Quiesced for S0ix |
@@ -46,7 +46,7 @@ Complete, daily-driver **OpenCore 1.0.8** EFI, custom Tiger Lake **Iris Xe** GPU
 | **4K (`3840×2160`) VP9 HW Decode (`XeVP9`)** | **473.4 fps** (`2.11 ms/frame`) | **5/5 frames bit-exact MD5** vs `libvpx-vp9`, works in Safari & Chrome |
 | **1080p HEVC (H.265) HW Encode (`XeHEVCEncoder`)** | **78.6 fps** (`12.73 ms/frame`) | HuC-free Gen12 VDEnc + HCP |
 | **4K (`3840×2160`) HEVC HW Encode (`XeHEVCEncoder`)** | **46.3 fps** (`21.59 ms/frame`) | HuC-free Gen12 VDEnc + HCP |
-| **S0ix Modern Standby (`SLP_S0` / `S0i2.0`)** | **99.7% `S0i2.0` (`1,321.7 s` / ~22 min)** | **99% PC10, 99% CC7, `0%` battery drop over 20 min unplugged**, `0 ms` RJ-45 wake (`tries=0`), `135 ms` wake span, 0 GPU resets, 0 dark wakes on battery |
+| **S0ix Modern Standby (39.3 h unplugged sleep)** | **99.86% `S0i2.0` (`39 h 12 m` / `39 h 16 m`)** | **99% PC10, 99% CC7, `84% → 33%` (`1.30%/hr`, `~0.48 W` on 729-cycle pack)**, **0 dark wakes**, **`0 ms` RJ-45 wake (`tries=0`)**, 0 GPU resets, 0 crashes |
 
 ---
 
